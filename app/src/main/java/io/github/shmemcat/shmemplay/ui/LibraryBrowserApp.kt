@@ -353,6 +353,7 @@ fun LibraryBrowserApp(
     if (showStats) {
         ListeningStatsScreen(
             tracks = tracks,
+            playlists = playlists,
             playerRepository = playerRepository,
             onEditPlaylists = { editorTrackIds = listOf(it.stableId) },
             onOpenArtist = { artist ->

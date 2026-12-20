@@ -314,3 +314,56 @@ object WrappedAggregator {
         )
     }
 }
+
+data class SkippedTrackCsvRow(
+    val rank: Int,
+    val skipCount: Int,
+    val playCount: Int,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val filename: String,
+    val canonicalPath: String,
+    val playlists: List<String>,
+    val lastSkippedAtIso: String,
+    val inLibrary: Boolean,
+)
+
+object ListeningStatsCsv {
+    private const val HEADER =
+        "rank,skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library"
+
+    fun formatSkippedTracks(rows: List<SkippedTrackCsvRow>): String = buildString {
+        append(HEADER)
+        append('\n')
+        for (row in rows) {
+            append(row.rank)
+            append(',')
+            append(row.skipCount)
+            append(',')
+            append(row.playCount)
+            append(',')
+            append(escape(row.title))
+            append(',')
+            append(escape(row.artist))
+            append(',')
+            append(escape(row.album))
+            append(',')
+            append(escape(row.filename))
+            append(',')
+            append(escape(row.canonicalPath))
+            append(',')
+            append(escape(row.playlists.joinToString("; ")))
+            append(',')
+            append(escape(row.lastSkippedAtIso))
+            append(',')
+            append(row.inLibrary)
+            append('\n')
+        }
+    }
+
+    internal fun escape(value: String): String {
+        val needsQuotes = value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        return if (!needsQuotes) value else "\"${value.replace("\"", "\"\"")}\""
+    }
+}

@@ -159,4 +159,45 @@ class ListeningStatsTest {
         assertEquals(listOf(12, 5, 2), summary.topArtists.map { it.playCount })
         assertEquals(2, summary.topArtists.first().uniqueSongs)
     }
+
+    @Test
+    fun skippedTracksCsvExportsAllRowsWithRfc4180Escaping() {
+        val rows = listOf(
+            SkippedTrackCsvRow(
+                rank = 1,
+                skipCount = 19,
+                playCount = 0,
+                title = "Hello, \"World\"",
+                artist = "Artist One; Artist Two",
+                album = "Album\nLine2",
+                filename = "01 Hello.mp3",
+                canonicalPath = "Music/Artist One/01 Hello.mp3",
+                playlists = listOf("Favorites.m3u", "Car, Drive.m3u"),
+                lastSkippedAtIso = "2026-12-20T07:00:00Z",
+                inLibrary = true,
+            ),
+            SkippedTrackCsvRow(
+                rank = 2,
+                skipCount = 1,
+                playCount = 3,
+                title = "Plain Song",
+                artist = "Solo",
+                album = "Record",
+                filename = "plain.mp3",
+                canonicalPath = "Music/Solo/plain.mp3",
+                playlists = emptyList(),
+                lastSkippedAtIso = "2026-12-19T12:30:00Z",
+                inLibrary = false,
+            ),
+        )
+
+        val csv = ListeningStatsCsv.formatSkippedTracks(rows)
+        val expected = listOf(
+            "rank,skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library",
+            "1,19,0,\"Hello, \"\"World\"\"\",Artist One; Artist Two,\"Album\nLine2\",01 Hello.mp3,Music/Artist One/01 Hello.mp3,\"Favorites.m3u; Car, Drive.m3u\",2026-12-20T07:00:00Z,true",
+            "2,1,3,Plain Song,Solo,Record,plain.mp3,Music/Solo/plain.mp3,,2026-12-19T12:30:00Z,false",
+        ).joinToString("\n") + "\n"
+
+        assertEquals(expected, csv)
+    }
 }

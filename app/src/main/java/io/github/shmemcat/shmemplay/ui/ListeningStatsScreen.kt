@@ -1,6 +1,9 @@
 package io.github.shmemcat.shmemplay.ui
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -54,16 +58,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.shmemcat.shmemplay.R
 import io.github.shmemcat.shmemplay.persistence.TrackSkipStatEntity
+import io.github.shmemcat.shmemplay.player.ListeningStatsCsv
 import io.github.shmemcat.shmemplay.player.ListeningStatsRepository
 import io.github.shmemcat.shmemplay.player.PlayerRepository
 import io.github.shmemcat.shmemplay.player.RankedArtistStat
 import io.github.shmemcat.shmemplay.player.RankedSongStat
+import io.github.shmemcat.shmemplay.player.SkippedTrackCsvRow
 import io.github.shmemcat.shmemplay.player.WrappedAggregator
 import io.github.shmemcat.shmemplay.player.listeningTrackKey
+import io.github.shmemcat.shmemplay.playlists.PlaylistSnapshot
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -78,6 +87,7 @@ private enum class StatsPeriodMode(val label: String) {
 @Composable
 internal fun ListeningStatsScreen(
     tracks: List<LibraryTrack>,
+    playlists: List<PlaylistSnapshot>,
     playerRepository: PlayerRepository?,
     onEditPlaylists: (LibraryTrack) -> Unit,
     onOpenArtist: (String) -> Unit,
@@ -141,6 +151,65 @@ internal fun ListeningStatsScreen(
     val mostSkipped by statsRepo.observeMostSkipped().collectAsState(initial = emptyList())
     val allTimePlays by statsRepo.observeAllTimePlayTotals().collectAsState(initial = emptyMap())
     val skipCounterSince by statsRepo.skipCounterSinceEpochMs.collectAsState()
+
+    val playlistsByTrackKey = remember(playlists, tracks) {
+        val map = linkedMapOf<String, LinkedHashSet<String>>()
+        for (snapshot in playlists) {
+            if (snapshot.live) continue
+            val name = snapshot.document.displayName
+            for (entry in snapshot.entries) {
+                val track = entry.track
+                if (track != null) {
+                    map.getOrPut(track.listeningTrackKey()) { linkedSetOf() }.add(name)
+                }
+                if (entry.normalizedPath.isNotBlank()) {
+                    map.getOrPut("path:${entry.normalizedPath}") { linkedSetOf() }.add(name)
+                }
+            }
+        }
+        map.mapValues { (_, names) -> names.toList() }
+    }
+
+    val exportSkipsCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val rows = mostSkipped.mapIndexed { index, entity ->
+            val live = libraryByKey[entity.trackKey]
+            val canonicalPath = live?.canonicalPlaylistPath
+                ?: entity.trackKey.removePrefix("path:").takeIf { entity.trackKey.startsWith("path:") }.orEmpty()
+            val filename = live?.displayName
+                ?: canonicalPath.substringAfterLast('/', "")
+            SkippedTrackCsvRow(
+                rank = index + 1,
+                skipCount = entity.skipCount,
+                playCount = allTimePlays[entity.trackKey] ?: 0,
+                title = live?.title ?: entity.title,
+                artist = live?.artist ?: entity.artist,
+                album = live?.album ?: entity.album,
+                filename = filename,
+                canonicalPath = canonicalPath,
+                playlists = playlistsByTrackKey[entity.trackKey].orEmpty(),
+                lastSkippedAtIso = Instant.ofEpochMilli(entity.lastSkippedAtEpochMs).toString(),
+                inLibrary = live != null,
+            )
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val csv = ListeningStatsCsv.formatSkippedTracks(rows)
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        out.write(csv.toByteArray(Charsets.UTF_8))
+                    } ?: error("Could not open file for writing")
+                }
+            }
+            val message = result.fold(
+                onSuccess = { "Exported ${pluralize(rows.size, "skipped song")} to CSV" },
+                onFailure = { "Export failed: ${it.message}" },
+            )
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val periodHeading = remember(periodMode, selectedYearMonth, selectedYear) {
         when (periodMode) {
@@ -312,7 +381,11 @@ internal fun ListeningStatsScreen(
                         totalSkips = totalSkips,
                         skippedSongsCount = mostSkipped.size,
                         countingSinceEpochMs = skipCounterSince,
+                        canExport = mostSkipped.isNotEmpty(),
                         canReset = mostSkipped.isNotEmpty() || skipCounterSince != null,
+                        onExportCsv = {
+                            exportSkipsCsvLauncher.launch("shmemplay-skips-${LocalDate.now()}.csv")
+                        },
                         onRequestReset = { confirmResetAllSkips = true },
                     )
                 }
@@ -737,7 +810,9 @@ private fun SkipOdometerCard(
     totalSkips: Int,
     skippedSongsCount: Int,
     countingSinceEpochMs: Long?,
+    canExport: Boolean,
     canReset: Boolean,
+    onExportCsv: () -> Unit,
     onRequestReset: () -> Unit,
 ) {
     Surface(
@@ -747,26 +822,35 @@ private fun SkipOdometerCard(
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Column {
+                Text(
+                    "Skip counter",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "All songs skipped via Next within the first 10 seconds",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Skip counter",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "Manual Next within the first 10 seconds",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Button(
+                    onClick = onExportCsv,
+                    enabled = canExport,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Export CSV")
                 }
-                OutlinedButton(onClick = onRequestReset, enabled = canReset) {
+                OutlinedButton(
+                    onClick = onRequestReset,
+                    enabled = canReset,
+                ) {
                     Text("Reset")
                 }
             }
