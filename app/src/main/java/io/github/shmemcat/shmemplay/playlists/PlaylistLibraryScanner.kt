@@ -183,21 +183,29 @@ class PlaylistLibraryScanner internal constructor(
         treeUri: Uri,
         document: PlaylistDocument,
         normalizedPaths: List<String>,
+    ) = recordVerifiedPlaylists(treeUri, listOf(document to normalizedPaths))
+
+    internal fun recordVerifiedPlaylists(
+        treeUri: Uri,
+        updates: List<Pair<PlaylistDocument, List<String>>>,
     ) {
+        if (updates.isEmpty()) return
         val treeKey = treeUri.toString()
         val generation = ensureCacheLoaded(treeKey)
-        val uriKey = document.uri.toString()
         synchronized(cacheLock) {
             if (cacheGeneration.get() != generation || loadedTreeUri != treeKey) return
-            if (PlaylistSnapshotCacheStore.hasCacheableMetadata(document)) {
-                cache[uriKey] = CachedPlaylist(
-                    displayName = document.displayName,
-                    sizeBytes = document.sizeBytes,
-                    lastModifiedMs = document.lastModifiedMs,
-                    normalizedPaths = normalizedPaths,
-                )
-            } else {
-                cache.remove(uriKey)
+            updates.forEach { (document, normalizedPaths) ->
+                val uriKey = document.uri.toString()
+                if (PlaylistSnapshotCacheStore.hasCacheableMetadata(document)) {
+                    cache[uriKey] = CachedPlaylist(
+                        displayName = document.displayName,
+                        sizeBytes = document.sizeBytes,
+                        lastModifiedMs = document.lastModifiedMs,
+                        normalizedPaths = normalizedPaths,
+                    )
+                } else {
+                    cache.remove(uriKey)
+                }
             }
         }
         persistCache(treeKey, generation)
@@ -343,13 +351,30 @@ class PlaylistLibraryScanner internal constructor(
             snapshots: List<PlaylistSnapshot>,
             selectedTrackIds: Set<String>,
         ): List<SelectionMembership> = snapshots.map { snapshot ->
-            val occurrences = snapshot.resolvedTracks.filter { it.stableId in selectedTrackIds }
-            SelectionMembership(
-                snapshot = snapshot,
-                selectedCount = selectedTrackIds.size,
-                presentTrackIds = occurrences.mapTo(linkedSetOf(), LibraryTrack::stableId),
-                occurrenceCount = occurrences.size,
-            )
+            val resolvedIds = snapshot.resolvedTrackIds
+            val presentIds = linkedSetOf<String>()
+            for (id in selectedTrackIds) {
+                if (id in resolvedIds) presentIds += id
+            }
+            if (presentIds.isEmpty()) {
+                SelectionMembership(
+                    snapshot = snapshot,
+                    selectedCount = selectedTrackIds.size,
+                    presentTrackIds = emptySet(),
+                    occurrenceCount = 0,
+                )
+            } else {
+                var occurrences = 0
+                for (track in snapshot.resolvedTracks) {
+                    if (track.stableId in presentIds) occurrences++
+                }
+                SelectionMembership(
+                    snapshot = snapshot,
+                    selectedCount = selectedTrackIds.size,
+                    presentTrackIds = presentIds,
+                    occurrenceCount = occurrences,
+                )
+            }
         }
     }
 }

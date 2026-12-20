@@ -129,19 +129,34 @@ internal fun BrowserProjection.inQueueOrder(entries: List<QueueTrack>): BrowserP
 }
 
 /** Playlist names/paths are independent of the query. Entries stay in their M3U order here. */
-internal class BrowserPlaylistIndex(val snapshots: List<PlaylistSnapshot>, checkCancelled: () -> Unit = {}) {
+internal class BrowserPlaylistIndex(
+    val snapshots: List<PlaylistSnapshot>,
+    previous: BrowserPlaylistIndex? = null,
+    checkCancelled: () -> Unit = {},
+) {
     data class Entry(val source: PlaylistEntry, val path: String)
     data class Playlist(val snapshot: PlaylistSnapshot, val name: String, val entries: List<Entry>) {
         val tracks = snapshot.resolvedTracks
         val missingFiles = snapshot.entries.any { it.track == null }
     }
-    val playlists = snapshots.map { snapshot ->
-        checkCancelled()
-        Playlist(snapshot, SearchText.normalize(snapshot.document.displayName), snapshot.entries.mapIndexed { i, entry ->
-            if (i % 256 == 0) checkCancelled()
-            Entry(entry, SearchText.normalize(entry.normalizedPath))
-        })
-    }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.snapshot.document.displayName })
+    val playlists: List<Playlist> = run {
+        val reused = previous?.playlists?.let { existing ->
+            val byRef = java.util.IdentityHashMap<PlaylistSnapshot, Playlist>(existing.size)
+            existing.forEach { byRef[it.snapshot] = it }
+            byRef
+        }
+        snapshots.map { snapshot ->
+            checkCancelled()
+            reused?.get(snapshot) ?: Playlist(
+                snapshot,
+                SearchText.normalize(snapshot.document.displayName),
+                snapshot.entries.mapIndexed { i, entry ->
+                    if (i % 256 == 0) checkCancelled()
+                    Entry(entry, SearchText.normalize(entry.normalizedPath))
+                },
+            )
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.snapshot.document.displayName })
+    }
 }
 
 internal data class BrowserSearchRequest(

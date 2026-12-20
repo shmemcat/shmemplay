@@ -215,8 +215,9 @@ fun LibraryBrowserApp(
         BrowserSection.PLAYLISTS -> playlistsScrollState
     }
     // Selection changes frequently. Keep library-wide filtering, indexing, and sorting out of that hot path.
-    val tracks = state.tracks
-    val playlists = state.browserPlaylists
+    // Remember by value so produceState keys (==) and index reference checks (===) can never diverge.
+    val tracks = remember(state.tracks) { state.tracks }
+    val playlists = remember(state.browserPlaylists) { state.browserPlaylists }
     val tracksById by produceState<Map<String, LibraryTrack>>(emptyMap(), tracks) {
         value = withContext(Dispatchers.Default) { tracks.associateBy(LibraryTrack::stableId) }
     }
@@ -240,9 +241,10 @@ fun LibraryBrowserApp(
         }
     }
     val playlistIndex by produceState<BrowserPlaylistIndex?>(null, playlists) {
+        val prior = value
         value = withContext(Dispatchers.Default) {
             val context = coroutineContext
-            BrowserPlaylistIndex(playlists) { context.ensureActive() }
+            BrowserPlaylistIndex(playlists, previous = prior) { context.ensureActive() }
         }
     }
     val viewedEntries = if (section == BrowserSection.QUEUES) playerState.book.viewed?.entries.orEmpty() else emptyList()

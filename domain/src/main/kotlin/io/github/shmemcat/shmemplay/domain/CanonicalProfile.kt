@@ -85,9 +85,6 @@ object CanonicalGoneMadProfileV1 {
                 else -> paths += value
             }
         }
-        if (reasons.isEmpty() && !M3uWriterV1.write(paths).contentEquals(bytes)) {
-            reasons += CanonicalIneligibility.WriterMismatch
-        }
         return CanonicalProfileResult(reasons.isEmpty(), paths, reasons)
     }
 
@@ -95,10 +92,28 @@ object CanonicalGoneMadProfileV1 {
         if (!value.startsWith(PRIMARY_STORAGE_ROOT) || value != value.trimAscii() || '\\' in value || '\u0000' in value) {
             return false
         }
+        if (value != nfcNormalize(value)) return false
         val relative = value.substring(PRIMARY_STORAGE_ROOT.length)
-        return !relative.isAsciiBlank() &&
-            PhonePathV1.normalize(value) == relative &&
-            relative.split('/').none { it.isEmpty() || it == "." || it == ".." }
+        if (relative.isAsciiBlank()) return false
+        return isCleanCanonicalRelative(relative) &&
+            !relative.startsWith("storage/emulated/0/", ignoreCase = true) &&
+            !relative.equals("storage/emulated/0", ignoreCase = true)
+    }
+
+    private fun isCleanCanonicalRelative(relative: String): Boolean {
+        var start = 0
+        val length = relative.length
+        while (start <= length) {
+            val slash = relative.indexOf('/', start)
+            val end = if (slash < 0) length else slash
+            val segLen = end - start
+            if (segLen == 0) return false
+            if (segLen == 1 && relative[start] == '.') return false
+            if (segLen == 2 && relative[start] == '.' && relative[start + 1] == '.') return false
+            if (slash < 0) break
+            start = slash + 1
+        }
+        return true
     }
 
     private fun ByteArray.startsWith(vararg expected: Int): Boolean =

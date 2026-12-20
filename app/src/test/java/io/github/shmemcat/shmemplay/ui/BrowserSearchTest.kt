@@ -280,4 +280,33 @@ class BrowserSearchTest {
         assertEquals(listOf(changed.first()), searchBrowser(old.copy(library = BrowserLibraryIndex.indexed(changed))).tracks)
         assertTrue(searchBrowser(old).tracks.isEmpty())
     }
+
+    @Test fun libraryBrowserStateCopyPreservesTracksAndPlaylistsReferenceIdentity() {
+        val mix = playlist("Mix.m3u", listOf(PlaylistEntry("Music/1.mp3", tracks[0])))
+        val base = io.github.shmemcat.shmemplay.playlists.LibraryBrowserState(
+            allTracks = tracks,
+            availableFolderRoots = listOf("Music"),
+            includedFolderRoots = setOf("Music"),
+            playlistScan = io.github.shmemcat.shmemplay.playlists.PlaylistLibraryScan(listOf(mix), emptyList()),
+        )
+        val afterUnrelatedCopy = base.copy(
+            loadingPlaylists = true,
+            mutation = io.github.shmemcat.shmemplay.playlists.BrowserMutationState.Result("Done"),
+        )
+        assertSame(base.tracks, afterUnrelatedCopy.tracks)
+        assertSame(base.browserPlaylists, afterUnrelatedCopy.browserPlaylists)
+        val afterSameFolders = base.withIncludedFolders(setOf("Music"))
+        assertSame(base.tracks, afterSameFolders.tracks)
+    }
+
+    @Test fun incrementalPlaylistIndexReusesUnchangedSnapshots() {
+        val first = playlist("Alpha.m3u", listOf(PlaylistEntry("Music/1.mp3", tracks[0])))
+        val second = playlist("Beta.m3u", listOf(PlaylistEntry("Music/2.mp3", tracks[1])))
+        val initial = BrowserPlaylistIndex(listOf(first, second))
+        val updatedSecond = second.copy(entries = second.entries + PlaylistEntry("Music/3.mp3", tracks[2]))
+        val incremental = BrowserPlaylistIndex(listOf(first, updatedSecond), previous = initial)
+        assertSame(initial.playlists[0], incremental.playlists[0])
+        assertNotSame(initial.playlists[1], incremental.playlists[1])
+        assertEquals(2, incremental.playlists[1].entries.size)
+    }
 }

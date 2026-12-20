@@ -16,10 +16,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 data class LibraryTrack(
     val identity: MediaStoreIdentity,
@@ -178,40 +177,46 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
                 }
             } ?: error("media provider returned no library cursor")
         }
-        val semaphore = Semaphore(MAX_CONCURRENT_TAG_READS)
-        rawRows.map { row ->
+        if (rawRows.isEmpty()) return@coroutineScope emptyList()
+        val tracks = arrayOfNulls<LibraryTrack>(rawRows.size)
+        val cursor = AtomicInteger(0)
+        val workerCount = minOf(MAX_CONCURRENT_TAG_READS, rawRows.size)
+        (0 until workerCount).map {
             async(Dispatchers.IO) {
-                coroutineContext.ensureActive()
-                val embedded = if (hasReadableEmbeddedTags(row.displayName)) {
-                    semaphore.withPermit {
-                        coroutineContext.ensureActive()
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val index = cursor.getAndIncrement()
+                    if (index >= rawRows.size) break
+                    val row = rawRows[index]
+                    val embedded = if (hasReadableEmbeddedTags(row.displayName)) {
                         readTags(row.contentUri)
+                    } else {
+                        AudioTextTags.Values()
                     }
-                } else {
-                    AudioTextTags.Values()
+                    val artist = Artists.join(
+                        Artists.credits(embedded.artists.ifEmpty { Artists.split(row.rawArtist) }),
+                    ).ifEmpty { "Unknown artist" }
+                    val genre = Genres.join(
+                        embedded.genres.ifEmpty { Genres.split(row.rawGenre) },
+                    ).ifEmpty { "Unknown genre" }
+                    tracks[index] = LibraryTrack(
+                        identity = MediaStoreIdentity(row.effectiveVolume, row.id),
+                        contentUri = row.contentUri,
+                        displayName = row.displayName,
+                        relativePath = row.relativePath,
+                        title = row.title,
+                        artist = artist,
+                        album = row.album,
+                        genre = genre,
+                        durationMs = row.durationMs,
+                        albumId = row.albumId,
+                        trackNumber = row.trackNumber,
+                        discNumber = row.discNumber,
+                    )
                 }
-                val artist = Artists.join(
-                    Artists.credits(embedded.artists.ifEmpty { Artists.split(row.rawArtist) }),
-                ).ifEmpty { "Unknown artist" }
-                val genre = Genres.join(
-                    embedded.genres.ifEmpty { Genres.split(row.rawGenre) },
-                ).ifEmpty { "Unknown genre" }
-                LibraryTrack(
-                    identity = MediaStoreIdentity(row.effectiveVolume, row.id),
-                    contentUri = row.contentUri,
-                    displayName = row.displayName,
-                    relativePath = row.relativePath,
-                    title = row.title,
-                    artist = artist,
-                    album = row.album,
-                    genre = genre,
-                    durationMs = row.durationMs,
-                    albumId = row.albumId,
-                    trackNumber = row.trackNumber,
-                    discNumber = row.discNumber,
-                )
             }
         }.awaitAll()
+        tracks.filterNotNull()
     }
 
     private fun hasReadableEmbeddedTags(name: String): Boolean =

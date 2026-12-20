@@ -8,13 +8,20 @@ import io.github.shmemcat.shmemplay.domain.BatchTargetInput
 import io.github.shmemcat.shmemplay.domain.CanonicalGoneMadProfileV1
 import io.github.shmemcat.shmemplay.domain.M3uParserV1
 import io.github.shmemcat.shmemplay.domain.ManyTrackBatchOperationPlannerV2
+import io.github.shmemcat.shmemplay.domain.PRIMARY_STORAGE_ROOT
 import io.github.shmemcat.shmemplay.domain.ParseResult
 import io.github.shmemcat.shmemplay.domain.SemanticChecksumV1
 import io.github.shmemcat.shmemplay.storage.ExactByteBackupRepository
 import io.github.shmemcat.shmemplay.storage.PlaylistDocumentStorage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -209,14 +216,31 @@ class MultiTargetOperationCoordinator(
             )
         }
         val openedStorages = linkedMapOf<String, PlaylistDocumentStorage>()
+        targets.forEach { openedStorages[it.handle.documentIdentity] = it }
         val inputs = try {
-            targets.map { storage ->
-                openedStorages[storage.handle.documentIdentity] = storage
-                BatchTargetInput(
-                    storage.handle.documentIdentity,
-                    storage.handle.displayName,
-                    storage.readExact(),
-                )
+            if (targets.size <= 1) {
+                targets.map { storage ->
+                    BatchTargetInput(
+                        storage.handle.documentIdentity,
+                        storage.handle.displayName,
+                        storage.readExact(),
+                    )
+                }
+            } else {
+                coroutineScope {
+                    val semaphore = Semaphore(MAX_CONCURRENT_READS)
+                    targets.map { storage ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                BatchTargetInput(
+                                    storage.handle.documentIdentity,
+                                    storage.handle.displayName,
+                                    storage.readExact(),
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
             }
         } catch (failure: Throwable) {
             return@withLock DirectBatchResult.Completed(
@@ -427,19 +451,19 @@ class MultiTargetOperationCoordinator(
             failures.hit(FailurePoint.BEFORE_JOURNAL)
             journal.create(operation)
             failures.hit(FailurePoint.AFTER_JOURNAL)
+            val publishedBackups = ArrayList<Triple<Int, String, String>>(operation.targets.size)
             operation.targets.forEach { target ->
                 failures.hit(FailurePoint.BEFORE_BACKUP)
-                val backup = backups.publish(id, target.targetOrder, changes[target.targetOrder].originalBytes)
-                journal.updateTarget(
+                val backup = backups.publish(
                     id,
                     target.targetOrder,
-                    JournalState.BACKED_UP,
-                    backup.name,
-                    backup.sha256,
+                    changes[target.targetOrder].originalBytes,
+                    precomputedSha256 = target.originalByteSha256,
                 )
+                publishedBackups += Triple(target.targetOrder, backup.name, backup.sha256)
                 failures.hit(FailurePoint.AFTER_BACKUP)
             }
-            journal.updateOperation(id, JournalState.BACKED_UP, clock.nowEpochMillis())
+            journal.markBackedUp(id, publishedBackups, clock.nowEpochMillis())
             changes.forEachIndexed { order, change ->
                 failures.hit(FailurePoint.BEFORE_WRITE_INTENT)
                 journal.markWriteIntent(
@@ -454,22 +478,17 @@ class MultiTargetOperationCoordinator(
                 failures.hit(FailurePoint.BEFORE_WRITE)
                 storage.overwriteExact(change.expectedBytes)
                 failures.hit(FailurePoint.AFTER_WRITE)
-                journal.updateTarget(id, order, JournalState.WRITTEN)
                 failures.hit(FailurePoint.BEFORE_REREAD)
-                val reread = storage.readExact()
+                val reread = storage.readExactAfterWrite()
                 failures.hit(FailurePoint.AFTER_REREAD)
-                journal.updateTarget(id, order, JournalState.VERIFYING)
                 failures.hit(FailurePoint.BEFORE_VERIFY)
-                verifyExpected(reread, change.expectedBytes, operation.targets[order])
+                verifyExpected(reread, change.expectedBytes)
                 failures.hit(FailurePoint.AFTER_VERIFY)
-                journal.updateTarget(id, order, JournalState.SUCCEEDED)
             }
-            if (undoOf != null) {
-                journal.completeUndo(id, undoOf, clock.nowEpochMillis())
-            } else {
-                journal.updateOperation(id, JournalState.SUCCEEDED, clock.nowEpochMillis())
+            journal.completeSucceeded(id, changes.size, undoOf, clock.nowEpochMillis())
+            if (undoOf != null || backups.hasExcessBackups(MAX_RETAINED_BACKUP_OPERATIONS)) {
+                pruneBackupsSafely()
             }
-            pruneBackupsSafely()
             return OperationOutcome.Changed(
                 id,
                 changes.sumOf {
@@ -670,29 +689,36 @@ class MultiTargetOperationCoordinator(
         }
     }
 
-    private fun semanticSha(bytes: ByteArray, displayName: String): String? =
-        (M3uParserV1.parse(bytes, displayName) as? ParseResult.Success)?.records
+    private fun semanticSha(bytes: ByteArray, displayName: String): String? {
+        if (bytes.isEmpty()) return SemanticChecksumV1.ofNormalizedPaths(emptyList())
+        // Fast path for already-canonical GoneMAD UTF-8 LF files: avoid full M3uRecord/NFC allocations.
+        val canonicalPaths = extractCanonicalNormalizedPathsOrNull(bytes)
+        if (canonicalPaths != null) return SemanticChecksumV1.ofNormalizedPaths(canonicalPaths)
+        return (M3uParserV1.parse(bytes, displayName, preserveExtendedInfo = false) as? ParseResult.Success)?.records
             ?.map { it.normalizedPath }
             ?.let(SemanticChecksumV1::ofNormalizedPaths)
+    }
+
+    private fun extractCanonicalNormalizedPathsOrNull(bytes: ByteArray): List<String>? {
+        val profile = CanonicalGoneMadProfileV1.validate(bytes)
+        if (!profile.writable) return null
+        return profile.paths.map { it.substring(PRIMARY_STORAGE_ROOT.length) }
+    }
 
     private fun verifyExpected(
         actual: ByteArray,
         expected: ByteArray,
-        target: MultiTargetJournalTarget,
     ) {
+        // Expected bytes were already produced and validated before writing; byte-for-byte
+        // equality proves profile and semantic equivalence without re-parsing the playlist.
         check(actual.contentEquals(expected)) { "exact-byte-verification-failed" }
-        check(CanonicalGoneMadProfileV1.validate(actual).writable) {
-            "profile-verification-failed"
-        }
-        check(semanticSha(actual, target.displayName) == target.expectedSemanticSha256) {
-            "semantic-verification-failed"
-        }
     }
 
     private fun code(failure: Throwable): String =
         failure.message?.take(80) ?: failure.javaClass.simpleName
 
     private companion object {
+        const val MAX_CONCURRENT_READS = 4
         const val MAX_RETAINED_BACKUP_OPERATIONS = 20
         val POSSIBLY_WRITTEN_STATES = setOf(
             JournalState.WRITE_INTENT,

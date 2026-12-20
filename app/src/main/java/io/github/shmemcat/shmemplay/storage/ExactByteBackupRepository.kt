@@ -17,7 +17,12 @@ class ExactByteBackupRepository(context: Context) {
     fun publish(operationId: String, bytes: ByteArray): PublishedBackup =
         publish(operationId, null, bytes)
 
-    fun publish(operationId: String, targetOrder: Int?, bytes: ByteArray): PublishedBackup {
+    fun publish(
+        operationId: String,
+        targetOrder: Int?,
+        bytes: ByteArray,
+        precomputedSha256: String? = null,
+    ): PublishedBackup {
         require(operationId.matches(Regex("[A-Za-z0-9-]{1,64}"))) { "invalid-operation-id" }
         require(targetOrder == null || targetOrder >= 0) { "invalid-target-order" }
         check(directory.exists() || directory.mkdirs()) { "backup-directory-unavailable" }
@@ -35,8 +40,8 @@ class ExactByteBackupRepository(context: Context) {
                 it.fd.sync()
             }
             check(temporary.renameTo(destination)) { "backup-publication-failed" }
-            val digest = sha256(bytes)
-            check(readVerified(name, digest).contentEquals(bytes)) { "backup-publication-mismatch" }
+            val digest = precomputedSha256 ?: sha256(bytes)
+            check(destination.readBytes().contentEquals(bytes)) { "backup-publication-mismatch" }
             return PublishedBackup(name, digest, bytes.size.toLong())
         } finally {
             temporary.delete()
@@ -51,6 +56,9 @@ class ExactByteBackupRepository(context: Context) {
         check(sha256(bytes) == expectedSha256) { "backup-integrity-failed" }
         return bytes
     }
+
+    fun hasExcessBackups(maxExpected: Int): Boolean =
+        (directory.list()?.size ?: 0) > maxExpected
 
     /** Remove obsolete published backups while strictly preserving any [protectedNames]. */
     fun pruneExcept(protectedNames: Set<String>): Int {

@@ -69,6 +69,16 @@ interface MultiTargetOperationJournal {
         backupSha256: String? = null,
         errorCode: String? = null,
     )
+    suspend fun markBackedUp(
+        operationId: String,
+        targetBackups: List<Triple<Int, String, String>>,
+        now: Long,
+    ) {
+        targetBackups.forEach { (order, backupName, backupSha256) ->
+            updateTarget(operationId, order, JournalState.BACKED_UP, backupName, backupSha256)
+        }
+        updateOperation(operationId, JournalState.BACKED_UP, now)
+    }
     suspend fun markWriteIntent(
         operationId: String,
         targetOrder: Int,
@@ -77,6 +87,21 @@ interface MultiTargetOperationJournal {
     ) {
         updateTarget(operationId, targetOrder, JournalState.WRITE_INTENT)
         if (updateOperationRow) updateOperation(operationId, JournalState.WRITE_INTENT, now)
+    }
+    suspend fun completeSucceeded(
+        operationId: String,
+        targetCount: Int,
+        undoOfOperationId: String?,
+        now: Long,
+    ) {
+        for (order in 0 until targetCount) {
+            updateTarget(operationId, order, JournalState.SUCCEEDED)
+        }
+        if (undoOfOperationId != null) {
+            completeUndo(operationId, undoOfOperationId, now)
+        } else {
+            updateOperation(operationId, JournalState.SUCCEEDED, now)
+        }
     }
     suspend fun completeUndo(
         undoOperationId: String,
@@ -135,6 +160,31 @@ class RoomMultiTargetOperationJournal(private val database: AppDatabase) :
         check(updated == 1) { "journal-target-missing" }
     }
 
+    override suspend fun markBackedUp(
+        operationId: String,
+        targetBackups: List<Triple<Int, String, String>>,
+        now: Long,
+    ) = database.withTransaction {
+        targetBackups.forEach { (order, backupName, backupSha256) ->
+            val updated = dao.updateTargetState(
+                operationId = operationId,
+                targetOrder = order,
+                state = JournalState.BACKED_UP.name,
+                backupName = backupName,
+                backupSha256 = backupSha256,
+                errorCode = null,
+            )
+            check(updated == 1) { "journal-target-missing" }
+        }
+        val opUpdated = dao.updateOperationState(
+            operationId = operationId,
+            state = JournalState.BACKED_UP.name,
+            updatedAtEpochMs = now,
+            errorCode = null,
+        )
+        check(opUpdated == 1) { "journal-operation-missing" }
+    }
+
     override suspend fun markWriteIntent(
         operationId: String,
         targetOrder: Int,
@@ -158,6 +208,41 @@ class RoomMultiTargetOperationJournal(private val database: AppDatabase) :
                 errorCode = null,
             )
             check(opUpdated == 1) { "journal-operation-missing" }
+        }
+    }
+
+    override suspend fun completeSucceeded(
+        operationId: String,
+        targetCount: Int,
+        undoOfOperationId: String?,
+        now: Long,
+    ) = database.withTransaction {
+        for (order in 0 until targetCount) {
+            val updated = dao.updateTargetState(
+                operationId = operationId,
+                targetOrder = order,
+                state = JournalState.SUCCEEDED.name,
+                backupName = null,
+                backupSha256 = null,
+                errorCode = null,
+            )
+            check(updated == 1) { "journal-target-missing" }
+        }
+        val opUpdated = dao.updateOperationState(
+            operationId = operationId,
+            state = JournalState.SUCCEEDED.name,
+            updatedAtEpochMs = now,
+            errorCode = null,
+        )
+        check(opUpdated == 1) { "journal-operation-missing" }
+        if (undoOfOperationId != null) {
+            val originalUpdated = dao.updateOperationState(
+                operationId = undoOfOperationId,
+                state = JournalState.UNDONE.name,
+                updatedAtEpochMs = now,
+                errorCode = null,
+            )
+            check(originalUpdated == 1) { "journal-operation-missing" }
         }
     }
 

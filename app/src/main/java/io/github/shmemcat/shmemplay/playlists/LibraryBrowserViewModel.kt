@@ -37,8 +37,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class LibraryBrowserViewModel(application: Application) : AndroidViewModel(application) {
     private val library = MediaStoreMusicLibraryRepository(application)
@@ -51,6 +54,8 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     private val snapshots = LibrarySnapshotStore(application)
     private var playlistsJob: Job? = null
     private var livePlaylistsJob: Job? = null
+    private val cacheSyncMutex = Mutex()
+    private val latestVerifiedByUri = ConcurrentHashMap<Uri, Pair<List<String>, Long>>()
     private val coordinator = MultiTargetOperationCoordinator(
         storageResolver = PlaylistDocumentStorageResolver(::openDiscoveredStorage),
         backups = ExactByteBackupRepository(application),
@@ -86,7 +91,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             )
             refreshOperationJournalState()
             if (cached == null) {
-                refreshLibrary()
+                runLibraryScan()
             } else if (!audioGranted) {
                 mutableState.value = mutableState.value.copy(permissionRequired = true, loadingLibrary = false)
             } else {
@@ -117,19 +122,16 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             discoveredDocuments = merged + scan.playlists.map(PlaylistSnapshot::document)
                 .filter { it.uri !in existingUris }
         }
-        mutableState.value = mutableState.value.copy(playlistScan = scan)
+        mutableState.value = mutableState.value.withPlaylistScan(scan)
     }
 
     private fun showTracks(tracks: List<LibraryTrack>, savedFolders: Set<String>?) {
         val roots = tracks.map(LibraryTrack::folderRoot).distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
         val included = (savedFolders ?: roots.toSet()).intersect(roots.toSet())
-        mutableState.value = mutableState.value.copy(
-            permissionRequired = false,
-            loadingLibrary = false,
+        mutableState.value = mutableState.value.withLibraryTracks(
             allTracks = tracks,
             availableFolderRoots = roots,
             includedFolderRoots = included,
-            error = null,
         )
     }
 
@@ -158,26 +160,28 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         playlistsJob?.cancel()
         revalidateJob?.cancel()
         mutableState.value = mutableState.value.copy(loadingLibrary = true, loadingPlaylists = false, error = null)
-        libraryJob = viewModelScope.launch {
-            val generation = withContext(Dispatchers.IO) {
-                snapshots.invalidate()
-                snapshots.generation
-            }
-            when (val result = library.loadAll()) {
-                MusicLibraryResult.PermissionRequired -> mutableState.value = mutableState.value.copy(
-                    permissionRequired = true,
-                    loadingLibrary = false,
-                )
-                is MusicLibraryResult.Failed -> mutableState.value = mutableState.value.copy(
-                    loadingLibrary = false,
-                    error = result.reason,
-                )
-                is MusicLibraryResult.Success -> {
-                    val savedFolders = withContext(Dispatchers.IO) { folderSettings.load() }
-                    showTracks(result.tracks, savedFolders)
-                    refreshPlaylists(forceRead = false)
-                    persistSnapshot(generation)
-                }
+        libraryJob = viewModelScope.launch { runLibraryScan() }
+    }
+
+    private suspend fun runLibraryScan() {
+        val generation = withContext(Dispatchers.IO) {
+            snapshots.invalidate()
+            snapshots.generation
+        }
+        when (val result = library.loadAll()) {
+            MusicLibraryResult.PermissionRequired -> mutableState.value = mutableState.value.copy(
+                permissionRequired = true,
+                loadingLibrary = false,
+            )
+            is MusicLibraryResult.Failed -> mutableState.value = mutableState.value.copy(
+                loadingLibrary = false,
+                error = result.reason,
+            )
+            is MusicLibraryResult.Success -> {
+                val savedFolders = withContext(Dispatchers.IO) { folderSettings.load() }
+                showTracks(result.tracks, savedFolders)
+                refreshPlaylists(forceRead = false)
+                persistSnapshot(generation)
             }
         }
     }
@@ -201,7 +205,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     fun setFolderIncluded(folder: String, included: Boolean) {
         val current = mutableState.value.includedFolderRoots
         val updated = if (included) current + folder else current - folder
-        mutableState.value = mutableState.value.copy(includedFolderRoots = updated)
+        mutableState.value = mutableState.value.withIncludedFolders(updated)
         viewModelScope.launch(Dispatchers.IO) { folderSettings.save(updated) }
         rescanLoadedPlaylists()
     }
@@ -215,12 +219,15 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         playlistsJob?.cancel()
         playlistsJob = viewModelScope.launch {
             val grant = prevalidatedGrant ?: withContext(Dispatchers.IO) { treeSettings.revalidate() }
-            mutableState.value = mutableState.value.copy(
-                grant = grant,
-                loadingPlaylists = grant is PlaylistTreeGrantState.Valid,
-                livePlaylists = mutableState.value.livePlaylists.map { it.copy(sourceError = "Checking source playlists…") },
-                error = null,
-            )
+            mutableState.value = mutableState.value
+                .withLivePlaylists(
+                    mutableState.value.livePlaylists.map { it.copy(sourceError = "Checking source playlists…") },
+                )
+                .copy(
+                    grant = grant,
+                    loadingPlaylists = grant is PlaylistTreeGrantState.Valid,
+                    error = null,
+                )
             val treeUri = (grant as? PlaylistTreeGrantState.Valid)?.treeUri
             if (treeUri == null) {
                 updatePlaylistScan(PlaylistLibraryScan(emptyList(), emptyList()), emptyList())
@@ -243,10 +250,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             onSuccess = { (allDocuments, scan) ->
                 // Preserve ALL discovered documents (including unparseable/corrupted ones) so recovery can open them.
                 discoveredDocuments = allDocuments
-                mutableState.value = mutableState.value.copy(
-                    playlistScan = scan,
-                    loadingPlaylists = false,
-                )
+                mutableState.value = mutableState.value.withPlaylistScan(scan, loadingPlaylists = false)
                 refreshLivePlaylists()
                 recoverIfNeeded()
             },
@@ -481,7 +485,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                 definitions to live
             }.onSuccess { (definitions, live) ->
                 if (mutableState.value.playlistScan === scan) {
-                    mutableState.value = mutableState.value.copy(localRecipes = definitions, livePlaylists = live)
+                    mutableState.value = mutableState.value.withLivePlaylists(live, definitions)
                 }
             }.onFailure {
                 if (it is CancellationException) throw it
@@ -625,7 +629,6 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         outcome: OperationOutcome,
         plan: BatchOperationPlan?,
     ) {
-        refreshOperationJournalState()
         val result = when (outcome) {
             is OperationOutcome.Changed -> BrowserMutationState.Result(
                 formatChangedSummary(outcome.occurrencesChanged, plan),
@@ -652,6 +655,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                 refreshPlaylists(forceRead = true)
             }
         }
+        viewModelScope.launch { refreshOperationJournalState() }
     }
 
     private fun formatChangedSummary(occurrencesChanged: Int, plan: BatchOperationPlan?): String {
@@ -683,28 +687,51 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         val changesByIdentity = plan.changes.associateBy(BatchTargetDecision.Change::documentIdentity)
         if (changesByIdentity.isEmpty()) return
         val tracks = currentTracks()
-        val updatedByUri = withContext(Dispatchers.IO) {
-            buildMap<Uri, PlaylistSnapshot> {
-                currentPlaylists.forEach { snapshot ->
-                    val change = changesByIdentity.entries.firstOrNull { (identity, _) ->
-                        PlaylistDocumentHandle.matchesIdentity(snapshot.document.uri, identity)
-                    }?.value ?: return@forEach
-                    val updatedPaths = extractCanonicalNormalizedPaths(change.expectedBytes)
-                    val updatedDoc = runCatching { treeService.readDocument(snapshot.document.uri) }
-                        .getOrDefault(snapshot.document.copy(sizeBytes = null, lastModifiedMs = null))
-                    playlistScanner.recordVerifiedPlaylist(treeUri, updatedDoc, updatedPaths)
-                    put(snapshot.document.uri, playlistScanner.linkSingle(updatedDoc, updatedPaths, tracks))
-                }
+        val (updatedByUri, cacheTargets) = withContext(Dispatchers.Default) {
+            val snapshots = linkedMapOf<Uri, PlaylistSnapshot>()
+            val pendingCache = mutableListOf<Triple<PlaylistDocument, List<String>, Long>>()
+            currentPlaylists.forEach { snapshot ->
+                val change = changesByIdentity.entries.firstOrNull { (identity, _) ->
+                    PlaylistDocumentHandle.matchesIdentity(snapshot.document.uri, identity)
+                }?.value ?: return@forEach
+                val updatedPaths = extractCanonicalNormalizedPaths(change.expectedBytes)
+                val expectedSize = change.expectedBytes.size.toLong()
+                val optimisticDoc = snapshot.document.copy(sizeBytes = expectedSize, lastModifiedMs = null)
+                snapshots[snapshot.document.uri] = playlistScanner.linkSingle(optimisticDoc, updatedPaths, tracks)
+                pendingCache += Triple(snapshot.document, updatedPaths, expectedSize)
             }
+            snapshots to pendingCache
         }
         if (updatedByUri.size != changesByIdentity.size || currentTracks() !== tracks) {
             refreshPlaylists(forceRead = true)
             return
         }
+        cacheTargets.forEach { (doc, paths, expectedSize) ->
+            latestVerifiedByUri[doc.uri] = paths to expectedSize
+        }
         val scan = mutableState.value.playlistScan
         val merged = scan.playlists.map { updatedByUri[it.document.uri] ?: it }
         updatePlaylistScan(scan.copy(playlists = merged))
         refreshLivePlaylists()
+        // Refresh SAF size/mtime metadata and persist the display cache once in the background
+        // so the playlist dialog closes immediately after verified writes complete.
+        viewModelScope.launch(Dispatchers.IO) {
+            cacheSyncMutex.withLock {
+                val updates = mutableListOf<Pair<PlaylistDocument, List<String>>>()
+                cacheTargets.forEach { (doc, paths, expectedSize) ->
+                    if (latestVerifiedByUri[doc.uri]?.first !== paths) return@forEach
+                    val freshDoc = runCatching { treeService.readDocument(doc.uri) }.getOrNull()
+                    if (freshDoc != null && freshDoc.sizeBytes == expectedSize) {
+                        updates += freshDoc to paths
+                    } else {
+                        updates += doc.copy(sizeBytes = null, lastModifiedMs = null) to paths
+                    }
+                }
+                if (updates.isNotEmpty()) {
+                    playlistScanner.recordVerifiedPlaylists(treeUri, updates)
+                }
+            }
+        }
     }
 
     private fun extractCanonicalNormalizedPaths(bytes: ByteArray): List<String> {

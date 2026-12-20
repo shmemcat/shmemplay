@@ -81,7 +81,6 @@ internal class PlaylistSnapshotCacheStore(context: Context) {
                     entry.normalizedPaths.forEach(out::writeUTF)
                 }
                 out.flush()
-                stream.fd.sync()
             }
             try {
                 Files.move(

@@ -7,6 +7,9 @@ object SearchText {
     private val whitespace = Regex("\\s+")
 
     fun normalize(value: String): String {
+        if (isFastAscii(value)) {
+            return normalizeAscii(value)
+        }
         val decomposed = Normalizer.normalize(value.replace('’', '\'').replace('‘', '\''), Normalizer.Form.NFD)
         val text = buildString(decomposed.length) {
             for (character in decomposed) {
@@ -14,6 +17,33 @@ object SearchText {
             }
         }
         return text.lowercase(Locale.ROOT).trim().replace(whitespace, " ")
+    }
+
+    private fun isFastAscii(value: String): Boolean {
+        for (index in 0 until value.length) {
+            val code = value[index].code
+            if (code >= 0x80 || (code < 0x20 && !isAsciiWhitespace(value[index]))) return false
+        }
+        return true
+    }
+
+    private fun normalizeAscii(value: String): String {
+        val sb = StringBuilder(value.length)
+        var pendingSpace = false
+        for (index in 0 until value.length) {
+            val ch = value[index]
+            if (ch == '\'') continue
+            if (isAsciiWhitespace(ch)) {
+                if (sb.isNotEmpty()) pendingSpace = true
+            } else {
+                if (pendingSpace) {
+                    sb.append(' ')
+                    pendingSpace = false
+                }
+                sb.append(if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch)
+            }
+        }
+        return sb.toString()
     }
 
     class Query(value: String) {

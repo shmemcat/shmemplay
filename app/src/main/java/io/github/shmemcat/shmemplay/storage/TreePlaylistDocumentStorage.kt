@@ -15,8 +15,7 @@ data class PlaylistDocumentHandle(
     val documentId: String,
     val displayName: String,
 ) {
-    val documentIdentity: String
-        get() = documentIdentity(documentId)
+    val documentIdentity: String = documentIdentity(documentId)
 
     companion object {
         fun documentIdentity(documentId: String): String = MessageDigest.getInstance("SHA-256")
@@ -41,6 +40,8 @@ data class PlaylistDocumentHandle(
 interface PlaylistDocumentStorage {
     val handle: PlaylistDocumentHandle
     fun readExact(): ByteArray
+    /** Immediate post-write verification read when [overwriteExact] just validated the handle. */
+    fun readExactAfterWrite(): ByteArray = readExact()
     fun overwriteExact(bytes: ByteArray)
 }
 
@@ -102,7 +103,13 @@ private class SafTreePlaylistDocumentStorage(
 
     override fun readExact(): ByteArray {
         validate(handle)
-        return resolver.openInputStream(handle.documentUri.toUri())?.use { input ->
+        return readStreamBounded()
+    }
+
+    override fun readExactAfterWrite(): ByteArray = readStreamBounded()
+
+    private fun readStreamBounded(): ByteArray =
+        resolver.openInputStream(handle.documentUri.toUri())?.use { input ->
             val output = ByteArrayOutputStream(16 * 1024)
             val buffer = ByteArray(8 * 1024)
             while (true) {
@@ -113,7 +120,6 @@ private class SafTreePlaylistDocumentStorage(
             }
             output.toByteArray()
         } ?: throw FileNotFoundException("playlist-input-unavailable")
-    }
 
     override fun overwriteExact(bytes: ByteArray) {
         validate(handle)

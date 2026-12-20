@@ -27,13 +27,58 @@ data class LibraryBrowserState(
     val recentOperations: List<MultiTargetJournalOperation> = emptyList(),
     val mutation: BrowserMutationState = BrowserMutationState.Idle,
     val error: String? = null,
+    val tracks: List<LibraryTrack> = allTracks.filter { it.folderRoot in includedFolderRoots },
+    val browserPlaylists: List<PlaylistSnapshot> = playlistScan.playlists + livePlaylists,
 ) {
-    val browserPlaylists: List<PlaylistSnapshot> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        playlistScan.playlists + livePlaylists
-    }
-    val tracks: List<LibraryTrack> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        allTracks.filter { it.folderRoot in includedFolderRoots }
-    }
     val busy: Boolean get() = loadingLibrary || loadingPlaylists || mutation is BrowserMutationState.Working
+
+    fun withLibraryTracks(
+        allTracks: List<LibraryTrack>,
+        availableFolderRoots: List<String>,
+        includedFolderRoots: Set<String>,
+    ): LibraryBrowserState {
+        val filtered = allTracks.filter { it.folderRoot in includedFolderRoots }
+        return copy(
+            permissionRequired = false,
+            loadingLibrary = false,
+            allTracks = allTracks,
+            availableFolderRoots = availableFolderRoots,
+            includedFolderRoots = includedFolderRoots,
+            tracks = if (filtered == tracks) tracks else filtered,
+            error = null,
+        )
+    }
+
+    fun withIncludedFolders(includedFolderRoots: Set<String>): LibraryBrowserState {
+        val filtered = allTracks.filter { it.folderRoot in includedFolderRoots }
+        return copy(
+            includedFolderRoots = includedFolderRoots,
+            tracks = if (filtered == tracks) tracks else filtered,
+        )
+    }
+
+    fun withPlaylistScan(
+        playlistScan: PlaylistLibraryScan,
+        loadingPlaylists: Boolean = this.loadingPlaylists,
+    ): LibraryBrowserState {
+        val combined = playlistScan.playlists + livePlaylists
+        return copy(
+            playlistScan = playlistScan,
+            loadingPlaylists = loadingPlaylists,
+            browserPlaylists = if (combined == browserPlaylists) browserPlaylists else combined,
+        )
+    }
+
+    fun withLivePlaylists(
+        livePlaylists: List<PlaylistSnapshot>,
+        localRecipes: List<LocalPlaylistRecipe> = this.localRecipes,
+    ): LibraryBrowserState {
+        val combined = playlistScan.playlists + livePlaylists
+        return copy(
+            localRecipes = localRecipes,
+            livePlaylists = livePlaylists,
+            browserPlaylists = if (combined == browserPlaylists) browserPlaylists else combined,
+        )
+    }
 }
 
