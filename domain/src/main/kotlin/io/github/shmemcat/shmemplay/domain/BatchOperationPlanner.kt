@@ -51,6 +51,7 @@ object BatchOperationPlannerV1 {
         targets: List<BatchTargetInput>,
     ): BatchOperationPlan {
         val generatedPath = CanonicalAbsolutePrimaryPathPlan.generate(canonicalNormalizedTrackPath)
+        val targetKey = canonicalNormalizedTrackPath.lowercase()
         require(targets.map { it.documentIdentity }.distinct().size == targets.size) {
             "duplicate-document-identity"
         }
@@ -64,15 +65,21 @@ object BatchOperationPlannerV1 {
                 )
             } else {
                 val indexes = profile.paths.indices.filter {
-                    pathsEqual(profile.paths[it], generatedPath)
+                    profile.paths[it].substring(PRIMARY_STORAGE_ROOT.length).equals(targetKey, ignoreCase = true)
                 }
                 val expectedPaths = when (action) {
                     BatchAction.ADD_ONE ->
                         if (indexes.isEmpty()) profile.paths + generatedPath else profile.paths
                     BatchAction.REMOVE_ALL ->
-                        profile.paths.filterNot { pathsEqual(it, generatedPath) }
+                        if (indexes.isEmpty()) {
+                            profile.paths
+                        } else {
+                            profile.paths.filterNot {
+                                it.substring(PRIMARY_STORAGE_ROOT.length).equals(targetKey, ignoreCase = true)
+                            }
+                        }
                 }
-                if (expectedPaths == profile.paths) {
+                if (expectedPaths === profile.paths) {
                     BatchTargetDecision.Skip(
                         target.documentIdentity,
                         target.displayName,
@@ -96,7 +103,4 @@ object BatchOperationPlannerV1 {
         }
         return BatchOperationPlan(action, generatedPath, decisions)
     }
-
-    private fun pathsEqual(left: String, right: String): Boolean =
-        PhonePathV1.normalize(left).equals(PhonePathV1.normalize(right), ignoreCase = true)
 }

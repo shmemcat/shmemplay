@@ -119,6 +119,39 @@ interface PlaylistOperationDao {
     @Update
     suspend fun updateTarget(target: PlaylistOperationTargetEntity)
 
+    @Query(
+        """
+        UPDATE playlist_operation
+        SET state = :state, updated_at_epoch_ms = :updatedAtEpochMs, error_code = :errorCode
+        WHERE operation_id = :operationId
+        """,
+    )
+    suspend fun updateOperationState(
+        operationId: String,
+        state: String,
+        updatedAtEpochMs: Long,
+        errorCode: String?,
+    ): Int
+
+    @Query(
+        """
+        UPDATE playlist_operation_target
+        SET state = :state,
+            backup_name = COALESCE(:backupName, backup_name),
+            backup_sha256 = COALESCE(:backupSha256, backup_sha256),
+            error_code = :errorCode
+        WHERE operation_id = :operationId AND target_order = :targetOrder
+        """,
+    )
+    suspend fun updateTargetState(
+        operationId: String,
+        targetOrder: Int,
+        state: String,
+        backupName: String?,
+        backupSha256: String?,
+        errorCode: String?,
+    ): Int
+
     @Transaction
     @Query("SELECT * FROM playlist_operation WHERE operation_id = :operationId")
     suspend fun get(operationId: String): OperationWithTargets?

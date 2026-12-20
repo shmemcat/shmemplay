@@ -6,6 +6,8 @@ data class PlaylistDocument(
     val uri: Uri,
     val displayName: String,
     val mimeType: String?,
+    val sizeBytes: Long? = null,
+    val lastModifiedMs: Long? = null,
 )
 
 enum class Capability {

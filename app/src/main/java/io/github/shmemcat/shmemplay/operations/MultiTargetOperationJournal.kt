@@ -54,6 +54,15 @@ interface MultiTargetOperationJournal {
         backupSha256: String? = null,
         errorCode: String? = null,
     )
+    suspend fun markWriteIntent(
+        operationId: String,
+        targetOrder: Int,
+        now: Long,
+        updateOperationRow: Boolean = true,
+    ) {
+        updateTarget(operationId, targetOrder, JournalState.WRITE_INTENT)
+        if (updateOperationRow) updateOperation(operationId, JournalState.WRITE_INTENT, now)
+    }
     suspend fun get(operationId: String): MultiTargetJournalOperation?
     suspend fun nonTerminal(): List<MultiTargetJournalOperation>
     suspend fun history(): List<MultiTargetJournalOperation>
@@ -79,11 +88,9 @@ class RoomMultiTargetOperationJournal(private val database: AppDatabase) :
         state: JournalState,
         now: Long,
         errorCode: String?,
-    ) = database.withTransaction {
-        val row = dao.get(operationId) ?: error("journal-operation-missing")
-        dao.updateOperation(
-            row.operation.copy(state = state.name, updatedAtEpochMs = now, errorCode = errorCode),
-        )
+    ) {
+        val updated = dao.updateOperationState(operationId, state.name, now, errorCode)
+        check(updated == 1) { "journal-operation-missing" }
     }
 
     override suspend fun updateTarget(
@@ -93,17 +100,42 @@ class RoomMultiTargetOperationJournal(private val database: AppDatabase) :
         backupName: String?,
         backupSha256: String?,
         errorCode: String?,
-    ) = database.withTransaction {
-        val target = dao.targets(operationId).singleOrNull { it.targetOrder == targetOrder }
-            ?: error("journal-target-missing")
-        dao.updateTarget(
-            target.copy(
-                state = state.name,
-                backupName = backupName ?: target.backupName,
-                backupSha256 = backupSha256 ?: target.backupSha256,
-                errorCode = errorCode,
-            ),
+    ) {
+        val updated = dao.updateTargetState(
+            operationId = operationId,
+            targetOrder = targetOrder,
+            state = state.name,
+            backupName = backupName,
+            backupSha256 = backupSha256,
+            errorCode = errorCode,
         )
+        check(updated == 1) { "journal-target-missing" }
+    }
+
+    override suspend fun markWriteIntent(
+        operationId: String,
+        targetOrder: Int,
+        now: Long,
+        updateOperationRow: Boolean,
+    ) = database.withTransaction {
+        val targetUpdated = dao.updateTargetState(
+            operationId = operationId,
+            targetOrder = targetOrder,
+            state = JournalState.WRITE_INTENT.name,
+            backupName = null,
+            backupSha256 = null,
+            errorCode = null,
+        )
+        check(targetUpdated == 1) { "journal-target-missing" }
+        if (updateOperationRow) {
+            val opUpdated = dao.updateOperationState(
+                operationId = operationId,
+                state = JournalState.WRITE_INTENT.name,
+                updatedAtEpochMs = now,
+                errorCode = null,
+            )
+            check(opUpdated == 1) { "journal-operation-missing" }
+        }
     }
 
     override suspend fun get(operationId: String): MultiTargetJournalOperation? =

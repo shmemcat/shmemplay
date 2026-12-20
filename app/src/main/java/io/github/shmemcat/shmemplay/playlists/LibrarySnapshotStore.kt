@@ -3,7 +3,6 @@ package io.github.shmemcat.shmemplay.playlists
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
-import io.github.shmemcat.shmemplay.domain.PhonePathV1
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import io.github.shmemcat.shmemplay.tracks.MediaStoreIdentity
 import java.io.DataInputStream
@@ -80,10 +79,13 @@ internal class LibrarySnapshotStore(context: Context) {
 
         /** Folder changes and cached restores only relink paths; they never reopen the M3Us. */
         fun resolve(scan: PlaylistLibraryScan, tracks: List<LibraryTrack>): PlaylistLibraryScan {
-            fun key(path: String) = PhonePathV1.normalize(path).orEmpty().lowercase(Locale.ROOT)
-            val byPath = tracks.mapNotNull { t -> t.canonicalPlaylistPath?.let { key(it) to t } }.toMap()
+            val byPath = HashMap<String, LibraryTrack>(tracks.size * 4 / 3 + 16)
+            for (track in tracks) {
+                val path = track.canonicalPlaylistPath ?: continue
+                byPath[path.lowercase(Locale.ROOT)] = track
+            }
             return scan.copy(playlists = scan.playlists.map { p ->
-                p.copy(entries = p.entries.map { e -> e.copy(track = byPath[key(e.normalizedPath)]) })
+                p.copy(entries = p.entries.map { e -> e.copy(track = byPath[e.normalizedPath.lowercase(Locale.ROOT)]) })
             })
         }
     }

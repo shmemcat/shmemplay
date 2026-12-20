@@ -7,11 +7,14 @@ const val PRIMARY_STORAGE_ROOT = "/storage/emulated/0/"
 object PhonePathV1 {
     fun normalize(value: String?): String? {
         if (value.isNullOrBlank()) return null
-        var path = Normalizer.normalize(value.trim().replace('\\', '/'), Normalizer.Form.NFC)
+        val trimmed = value.trim()
+        val slashed = if ('\\' in trimmed) trimmed.replace('\\', '/') else trimmed
+        var path = if (isAscii(slashed)) slashed else Normalizer.normalize(slashed, Normalizer.Form.NFC)
         while (path.startsWith("./")) path = path.substring(2)
         if (path.startsWith(PRIMARY_STORAGE_ROOT, ignoreCase = true)) {
             path = path.substring(PRIMARY_STORAGE_ROOT.length)
         }
+        if (isCleanRelativeSegments(path)) return path
         val segments = ArrayDeque<String>()
         path.split('/').forEach { segment ->
             when (segment) {
@@ -21,6 +24,25 @@ object PhonePathV1 {
             }
         }
         return segments.joinToString("/")
+    }
+
+    private fun isAscii(value: String): Boolean {
+        for (index in 0 until value.length) {
+            if (value[index].code >= 0x80) return false
+        }
+        return true
+    }
+
+    private fun isCleanRelativeSegments(path: String): Boolean {
+        if (path.isEmpty()) return true
+        if (path[0] == '/' || path[path.length - 1] == '/' || path[0] == '.') return false
+        var previous = path[0]
+        for (index in 1 until path.length) {
+            val current = path[index]
+            if (previous == '/' && (current == '/' || current == '.')) return false
+            previous = current
+        }
+        return true
     }
 }
 

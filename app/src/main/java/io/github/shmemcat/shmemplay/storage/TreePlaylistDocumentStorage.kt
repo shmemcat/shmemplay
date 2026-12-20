@@ -13,7 +13,15 @@ data class PlaylistDocumentHandle(
     val displayName: String,
 ) {
     val documentIdentity: String
-        get() = documentId.hashCode().toUInt().toString(16)
+        get() = documentIdentity(documentId)
+
+    companion object {
+        fun documentIdentity(documentId: String): String =
+            documentId.hashCode().toUInt().toString(16)
+
+        fun documentIdentity(documentUri: Uri): String =
+            documentIdentity(DocumentsContract.getDocumentId(documentUri))
+    }
 }
 
 interface PlaylistDocumentStorage {
@@ -22,7 +30,7 @@ interface PlaylistDocumentStorage {
     fun overwriteExact(bytes: ByteArray)
 }
 
-/** Revalidate on each access because a provider document can change after discovery. */
+/** Revalidate on each read/write because a provider document can change after discovery. */
 class TreePlaylistDocumentStorageFactory(private val context: Context) {
     private val resolver = context.contentResolver
 
@@ -37,7 +45,6 @@ class TreePlaylistDocumentStorageFactory(private val context: Context) {
             documentId = documentId,
             displayName = document.displayName,
         )
-        validate(handle)
         return SafTreePlaylistDocumentStorage(context, handle, ::validate)
     }
 

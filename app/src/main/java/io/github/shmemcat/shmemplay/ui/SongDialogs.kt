@@ -18,7 +18,9 @@ import io.github.shmemcat.shmemplay.R
 import io.github.shmemcat.shmemplay.domain.Mp3Tags
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import io.github.shmemcat.shmemplay.player.ListeningStatsRepository
 import io.github.shmemcat.shmemplay.player.PlayerRepository
+import io.github.shmemcat.shmemplay.player.TrackListeningCounts
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 
 @Composable internal fun SongOptionsDialog(track: LibraryTrack, repository: PlayerRepository?, queueId: String?, onPlaylist: (LibraryTrack) -> Unit, onDismiss: () -> Unit) {
@@ -71,6 +73,11 @@ import io.github.shmemcat.shmemplay.tracks.LibraryTrack
     val context = LocalContext.current
     var edit by remember { mutableStateOf(false) }
     val navigation = LocalSongPlayback.current
+    val listeningCounts by produceState<TrackListeningCounts?>(null, track.stableId) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { ListeningStatsRepository.get(context).getTrackCounts(track) }.getOrNull()
+        }
+    }
     val metadata by produceState<Map<String,String?>>(emptyMap(), track.stableId) {
         value = withContext(Dispatchers.IO) {
             val result = linkedMapOf<String,String?>()
@@ -103,6 +110,12 @@ import io.github.shmemcat.shmemplay.tracks.LibraryTrack
                             MenuAction(name) { navigation.navigate(label, name); onDismiss() }
                         }
                     } else if (label == "Album" && navigation != null) MenuAction(value) { navigation.navigate(label,value);onDismiss() } else Text(value.ifBlank { "Not available" }) }
+            }
+            listeningCounts?.let { counts ->
+                Column {
+                    Text("Listening stats", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text("${counts.playCount} plays · ${counts.skipCount} early skips")
+                }
             }
             listOf("Album artist","Composer","Lyricist","Track number","Disc number","Year","Embedded lyrics").forEach { label ->
                 Column { Text(label,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary);Text(metadata[label]?.takeIf { it.isNotBlank() } ?: "Not available") }

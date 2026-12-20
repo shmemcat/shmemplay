@@ -23,7 +23,8 @@ object ManyTrackBatchOperationPlannerV2 {
         require(normalizedPaths.isNotEmpty()) { "no-track-paths" }
 
         val generatedPaths = normalizedPaths.map(CanonicalAbsolutePrimaryPathPlan::generate)
-        val selectedKeys = generatedPaths.mapTo(linkedSetOf(), ::pathKey)
+        val generatedKeys = normalizedPaths.map(String::lowercase)
+        val selectedKeys = generatedKeys.toCollection(linkedSetOf())
         val operationLabel = if (generatedPaths.size == 1) {
             generatedPaths.single()
         } else {
@@ -38,23 +39,36 @@ object ManyTrackBatchOperationPlannerV2 {
                     profile.reasons.map(CanonicalIneligibility::code),
                 )
             } else {
-                val originalIndexes = profile.paths.indices.filter { index ->
-                    pathKey(profile.paths[index]) in selectedKeys
-                }
+                // CanonicalGoneMadProfileV1 already proved every path is PRIMARY_STORAGE_ROOT + canonical relative path.
+                val entryKeys = profile.paths.map { it.substring(PRIMARY_STORAGE_ROOT.length).lowercase() }
+                val originalIndexes = entryKeys.indices.filter { index -> entryKeys[index] in selectedKeys }
                 val expectedPaths = when (action) {
                     BatchAction.ADD_ONE -> {
-                        val existingKeys = profile.paths.mapTo(hashSetOf(), ::pathKey)
-                        profile.paths + generatedPaths.filter { pathKey(it) !in existingKeys }
+                        val existingKeys = entryKeys.toHashSet()
+                        val toAppend = generatedPaths.indices
+                            .filter { generatedKeys[it] !in existingKeys }
+                            .map(generatedPaths::get)
+                        if (toAppend.isEmpty()) profile.paths else profile.paths + toAppend
                     }
-                    BatchAction.REMOVE_ALL -> profile.paths.filter { pathKey(it) !in selectedKeys }
+                    BatchAction.REMOVE_ALL -> {
+                        if (originalIndexes.isEmpty()) {
+                            profile.paths
+                        } else {
+                            profile.paths.filterIndexed { index, _ -> entryKeys[index] !in selectedKeys }
+                        }
+                    }
                 }
-                if (expectedPaths == profile.paths) {
+                if (expectedPaths === profile.paths) {
                     BatchTargetDecision.Skip(
                         target.documentIdentity,
                         target.displayName,
                         if (action == BatchAction.ADD_ONE) "all-already-present" else "all-already-absent",
                     )
                 } else {
+                    val expectedOccurrenceCount = when (action) {
+                        BatchAction.ADD_ONE -> originalIndexes.size + (expectedPaths.size - profile.paths.size)
+                        BatchAction.REMOVE_ALL -> 0
+                    }
                     BatchTargetDecision.Change(
                         documentIdentity = target.documentIdentity,
                         displayName = target.displayName,
@@ -62,7 +76,7 @@ object ManyTrackBatchOperationPlannerV2 {
                         expectedBytes = M3uWriterV1.write(expectedPaths),
                         generatedPath = operationLabel,
                         originalOccurrenceIndexes = originalIndexes,
-                        expectedOccurrenceCount = expectedPaths.count { pathKey(it) in selectedKeys },
+                        expectedOccurrenceCount = expectedOccurrenceCount,
                     )
                 }
             }

@@ -1,0 +1,162 @@
+package io.github.shmemcat.shmemplay.player
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class ListeningStatsTest {
+    private val songA = QueueTrack(
+        id = "external_primary:1",
+        uri = "content://media/1",
+        title = "Song A",
+        artist = "Artist One",
+        album = "Album One",
+        durationMs = 100_000L,
+        filename = "song-a.mp3",
+        relativePath = "Music/Artist One/",
+    )
+
+    private val songB = QueueTrack(
+        id = "external_primary:2",
+        uri = "content://media/2",
+        title = "Song B",
+        artist = "Artist One; Artist Two",
+        album = "Album Two",
+        durationMs = 200_000L,
+        filename = "song-b.mp3",
+        relativePath = "Music/Artist One/",
+    )
+
+    @Test
+    fun canonicalTrackKeyPrefersNormalizedPathAndFallsBackToStableId() {
+        assertEquals(
+            "path:Music/Artist One/song-a.mp3",
+            ListeningTrackKey.fromQueueTrack(songA),
+        )
+        val noPath = songA.copy(relativePath = null)
+        assertEquals("id:external_primary:1", ListeningTrackKey.fromQueueTrack(noPath))
+    }
+
+    @Test
+    fun earlyManualNextIncludingZeroMsRapidSurfingCountsAsSkip() {
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", songA, 0L, playing = true)
+        val first = tracker.onAdvance("q1", songA, 0L, playing = true, manualNext = true, transitioned = true)
+        assertEquals(songA, first.recordedSkip)
+        assertNull(first.recordedPlay)
+
+        tracker.observe("q1", songB, 0L, playing = true)
+        tracker.observe("q1", songB, 1_500L, playing = true)
+        val second = tracker.onAdvance("q1", songB, 10_000L, playing = true, manualNext = true, transitioned = true)
+        assertEquals(songB, second.recordedSkip)
+    }
+
+    @Test
+    fun manualNextAfterTenSecondsOrWithoutTransitionDoesNotCountAsSkip() {
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", songA, 0L, playing = true)
+        val afterTen = tracker.onAdvance("q1", songA, 10_001L, playing = true, manualNext = true, transitioned = true)
+        assertNull(afterTen.recordedSkip)
+
+        tracker.observe("q1", songB, 0L, playing = true)
+        val noTransition = tracker.onAdvance("q1", songB, 2_000L, playing = true, manualNext = true, transitioned = false)
+        assertNull(noTransition.recordedSkip)
+    }
+
+    @Test
+    fun shortInterludePastHalfwayIsNotCountedAsEarlySkip() {
+        val interlude = songA.copy(id = "external_primary:9", durationMs = 8_000L)
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", interlude, 0L, playing = true)
+        val outcome = tracker.onAdvance("q1", interlude, 5_000L, playing = true, manualNext = true, transitioned = true)
+        assertNull(outcome.recordedSkip)
+    }
+
+    @Test
+    fun listeningToMostOfSongCountsPlayAndRestartingCountsSecondPlay() {
+        val tracker = ListeningSessionTracker()
+        var plays = 0
+        var pos = 0L
+        // Step through 65s of a 100s song in 1s increments.
+        tracker.observe("q1", songA, 0L, playing = true)
+        repeat(65) {
+            pos += 1_000L
+            if (tracker.observe("q1", songA, pos, playing = true) != null) plays++
+        }
+        assertEquals(1, plays)
+
+        // Continuing to 80s does not double-count the same listen.
+        repeat(15) {
+            pos += 1_000L
+            if (tracker.observe("q1", songA, pos, playing = true) != null) plays++
+        }
+        assertEquals(1, plays)
+
+        // User hits Back/Restart to listen again.
+        tracker.onTrackRestarted()
+        pos = 0L
+        repeat(65) {
+            pos += 1_000L
+            if (tracker.observe("q1", songA, pos, playing = true) != null) plays++
+        }
+        assertEquals(2, plays)
+    }
+
+    @Test
+    fun scrubbingForwardDoesNotFakeAPlayCount() {
+        val tracker = ListeningSessionTracker()
+        assertNull(tracker.observe("q1", songA, 0L, playing = true))
+        assertNull(tracker.observe("q1", songA, 2_000L, playing = true))
+        // Big jump forward to 95s should not count as 93s of listening.
+        assertNull(tracker.observe("q1", songA, 95_000L, playing = true))
+        assertNull(tracker.observe("q1", songA, 99_000L, playing = true))
+        val ended = tracker.onAdvance("q1", songA, 100_000L, playing = true, manualNext = false, transitioned = true)
+        assertNull(ended.recordedPlay)
+    }
+
+    @Test
+    fun rewindingMidSongPreservesAccumulatedListeningTime() {
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", songA, 0L, playing = true)
+        var pos = 0L
+        repeat(45) {
+            pos += 1_000L
+            assertNull(tracker.observe("q1", songA, pos, playing = true))
+        }
+        // Rewind 10s back to 35s to replay the chorus.
+        pos = 35_000L
+        assertNull(tracker.observe("q1", songA, pos, playing = true))
+        var recorded: RecordedPlayEvent? = null
+        repeat(20) {
+            pos += 1_000L
+            val event = tracker.observe("q1", songA, pos, playing = true)
+            if (event != null) recorded = event
+        }
+        assertNotNull(recorded)
+        assertEquals(songA.durationMs, recorded!!.listenedMs)
+    }
+
+    @Test
+    fun wrappedAggregatorRanksTopSongsAndSplitsMultiArtistCredits() {
+        val records = listOf(
+            MonthlyPlayRecord(202611, "path:a", "Song A", "Artist One", "Alb", playCount = 4, listenedMs = 400_000L, lastPlayedAtEpochMs = 100L),
+            MonthlyPlayRecord(202612, "path:a", "Song A", "Artist One", "Alb", playCount = 3, listenedMs = 300_000L, lastPlayedAtEpochMs = 200L),
+            MonthlyPlayRecord(202612, "path:b", "Song B", "Artist One; Artist Two", "Alb2", playCount = 5, listenedMs = 1_000_000L, lastPlayedAtEpochMs = 300L),
+            MonthlyPlayRecord(202612, "path:c", "Song C", "Artist Three", "Alb3", playCount = 2, listenedMs = 200_000L, lastPlayedAtEpochMs = 250L),
+        )
+
+        val summary = WrappedAggregator.aggregate(records)
+        assertEquals(14, summary.totalPlays)
+        assertEquals(1_900_000L, summary.totalListenedMs)
+        assertEquals(3, summary.uniqueSongs)
+        assertEquals(3, summary.uniqueArtists)
+
+        assertEquals(listOf("Song A", "Song B", "Song C"), summary.topSongs.map { it.title })
+        assertEquals(listOf(7, 5, 2), summary.topSongs.map { it.playCount })
+
+        assertEquals(listOf("Artist One", "Artist Two", "Artist Three"), summary.topArtists.map { it.artist })
+        assertEquals(listOf(12, 5, 2), summary.topArtists.map { it.playCount })
+        assertEquals(2, summary.topArtists.first().uniqueSongs)
+    }
+}

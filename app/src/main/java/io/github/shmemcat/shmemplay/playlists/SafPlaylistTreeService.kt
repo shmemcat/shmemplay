@@ -19,6 +19,8 @@ class SafPlaylistTreeService(context: Context) {
             val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modifiedColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
             buildList {
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameColumn)
@@ -31,6 +33,8 @@ class SafPlaylistTreeService(context: Context) {
                             ),
                             displayName = name,
                             mimeType = cursor.getString(mimeColumn),
+                            sizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else null,
+                            lastModifiedMs = if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) cursor.getLong(modifiedColumn) else null,
                         ),
                     )
                 }
@@ -246,7 +250,7 @@ class SafPlaylistTreeService(context: Context) {
         )?.use { it.moveToFirst() } == true
     }.getOrDefault(false)
 
-    private fun readDocument(uri: Uri): PlaylistDocument = resolver.query(
+    internal fun readDocument(uri: Uri): PlaylistDocument = resolver.query(
         uri,
         PROJECTION,
         null,
@@ -254,10 +258,14 @@ class SafPlaylistTreeService(context: Context) {
         null,
     )?.use { cursor ->
         check(cursor.moveToFirst()) { "playlist-document-missing" }
+        val sizeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+        val modifiedColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         PlaylistDocument(
-            uri,
-            cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)),
-            cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)),
+            uri = uri,
+            displayName = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)),
+            mimeType = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)),
+            sizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else null,
+            lastModifiedMs = if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) cursor.getLong(modifiedColumn) else null,
         )
     } ?: error("provider-returned-no-cursor")
 
@@ -269,6 +277,8 @@ class SafPlaylistTreeService(context: Context) {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
     }
 }

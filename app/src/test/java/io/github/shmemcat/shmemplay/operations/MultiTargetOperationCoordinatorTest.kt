@@ -1,7 +1,9 @@
 package io.github.shmemcat.shmemplay.operations
 
 import android.content.Context
+import androidx.room.Room
 import io.github.shmemcat.shmemplay.domain.BatchAction
+import io.github.shmemcat.shmemplay.persistence.AppDatabase
 import io.github.shmemcat.shmemplay.storage.ExactByteBackupRepository
 import io.github.shmemcat.shmemplay.storage.PlaylistDocumentHandle
 import io.github.shmemcat.shmemplay.storage.PlaylistDocumentStorage
@@ -148,6 +150,96 @@ class MultiTargetOperationCoordinatorTest {
         assertArrayEquals(firstAfterApply, first.bytes)
     }
 
+    @Test
+    fun `applyManyDirect reads once before writing and once to verify`() = runBlocking {
+        val first = storage("first", "/storage/emulated/0/Music/one.mp3\n")
+        val second = storage("second", "")
+        val coordinator = coordinator()
+
+        val result = coordinator.applyManyDirect(
+            action = BatchAction.ADD_ONE,
+            canonicalNormalizedTrackPaths = listOf("Music/song.mp3"),
+            targets = listOf(first, second),
+            trackIdentityRedacted = "track",
+            approvalSource = "LIBRARY_BROWSER",
+            requiresReconfirmation = { false },
+        )
+
+        assertTrue(result is DirectBatchResult.Completed)
+        val completed = result as DirectBatchResult.Completed
+        assertTrue(completed.outcome is OperationOutcome.Changed)
+        assertEquals(2, first.readCount) // 1 pre-write read + 1 post-write verification reread
+        assertEquals(2, second.readCount)
+        assertEquals(2, completed.appliedPlan?.changes?.size)
+    }
+
+    @Test
+    fun `applyManyDirect pauses for reconfirmation on drift and subsequent apply rechecks freshness`() = runBlocking {
+        val target = storage("one", "/storage/emulated/0/Music/one.mp3\n")
+        val coordinator = coordinator()
+
+        val direct = coordinator.applyManyDirect(
+            action = BatchAction.ADD_ONE,
+            canonicalNormalizedTrackPaths = listOf("Music/song.mp3"),
+            targets = listOf(target),
+            trackIdentityRedacted = "track",
+            approvalSource = "LIBRARY_BROWSER",
+            requiresReconfirmation = { true },
+        )
+
+        assertTrue(direct is DirectBatchResult.ReconfirmationRequired)
+        assertTrue(journal.rows.isEmpty())
+        assertTrue(target.writeLog.isEmpty())
+
+        // External edit while reconfirmation dialog is open must still be rejected by apply().
+        target.bytes = "/storage/emulated/0/Music/other.mp3\n".toByteArray()
+        val applied = coordinator.apply(
+            (direct as DirectBatchResult.ReconfirmationRequired).preview,
+            "track",
+            "LIBRARY_BROWSER",
+        )
+        assertEquals(OperationOutcome.FailedSafe(null, "confirmation-stale"), applied)
+    }
+
+    @Test
+    fun `room journal direct updates preserve backup metadata through write intent and completion`() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val roomJournal = RoomMultiTargetOperationJournal(db)
+            val first = storage("first", "/storage/emulated/0/Music/one.mp3\n")
+            val second = storage("second", "")
+            val roomCoordinator = MultiTargetOperationCoordinator(
+                storageResolver = PlaylistDocumentStorageResolver { checkNotNull(storages[it]) },
+                backups = ExactByteBackupRepository(context),
+                journal = roomJournal,
+                clock = OperationClock { 1234L },
+                operationId = { "room-batch-${++nextId}" },
+            )
+            val completed = roomCoordinator.applyManyDirect(
+                action = BatchAction.ADD_ONE,
+                canonicalNormalizedTrackPaths = listOf("Music/song.mp3"),
+                targets = listOf(first, second),
+                trackIdentityRedacted = "track",
+                approvalSource = "LIBRARY_BROWSER",
+            ) as DirectBatchResult.Completed
+            val changed = completed.outcome as OperationOutcome.Changed
+            val stored = checkNotNull(roomJournal.get(changed.operationId))
+            assertEquals(JournalState.SUCCEEDED, stored.state)
+            assertEquals(2, stored.targets.size)
+            assertTrue(stored.targets.all { !it.backupName.isNullOrBlank() && !it.backupSha256.isNullOrBlank() })
+
+            // Undo must succeed, proving backup pointers were preserved through direct SQL updates.
+            val undo = roomCoordinator.undo(changed.operationId)
+            assertTrue(undo is OperationOutcome.Changed)
+            assertArrayEquals("/storage/emulated/0/Music/one.mp3\n".toByteArray(), first.bytes)
+            assertArrayEquals(byteArrayOf(), second.bytes)
+        } finally {
+            db.close()
+        }
+    }
+
     private fun storage(identity: String, content: String) =
         MemoryStorage(identity, content.toByteArray(), writeEvents).also {
             storages[it.handle.documentIdentity] = it
@@ -176,10 +268,14 @@ class MultiTargetOperationCoordinatorTest {
         var failWrite: (() -> Unit)? = null
         val writeLog = mutableListOf<String>()
         val restoreLog = mutableListOf<String>()
+        var readCount = 0
         private var successfulWrites = 0
         private var attempts = 0
 
-        override fun readExact() = bytes.copyOf()
+        override fun readExact(): ByteArray {
+            readCount++
+            return bytes.copyOf()
+        }
 
         override fun overwriteExact(bytes: ByteArray) {
             attempts++

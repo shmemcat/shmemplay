@@ -12,13 +12,16 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ApprovedAliasEntity::class,
         PlaylistOperationEntity::class,
         PlaylistOperationTargetEntity::class,
+        TrackSkipStatEntity::class,
+        TrackMonthlyPlayEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun approvedAliasDao(): ApprovedAliasDao
     abstract fun playlistOperationDao(): PlaylistOperationDao
+    abstract fun listeningStatsDao(): ListeningStatsDao
 
     companion object {
         @Volatile
@@ -31,7 +34,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     // This filename is a persistence key; changing it would disconnect aliases and recovery journals.
                     "shmemplaylist.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }
@@ -100,6 +103,47 @@ abstract class AppDatabase : RoomDatabase() {
                     "CREATE UNIQUE INDEX IF NOT EXISTS " +
                         "`index_playlist_operation_target_operation_id_target_order` " +
                         "ON `playlist_operation_target` (`operation_id`, `target_order`)",
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_skip_stats` (
+                        `track_key` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `skip_count` INTEGER NOT NULL,
+                        `last_skipped_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`track_key`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_track_skip_stats_skip_count` " +
+                        "ON `track_skip_stats` (`skip_count`)",
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_monthly_plays` (
+                        `year_month` INTEGER NOT NULL,
+                        `track_key` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `play_count` INTEGER NOT NULL,
+                        `listened_ms` INTEGER NOT NULL,
+                        `last_played_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`year_month`, `track_key`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_track_monthly_plays_track_key` " +
+                        "ON `track_monthly_plays` (`track_key`)",
                 )
             }
         }

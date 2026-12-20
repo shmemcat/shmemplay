@@ -38,7 +38,10 @@ interface PlaybackEngine {
  * Serialize service and UI writes to prevent competing queue updates.
  * Separate position checkpoints avoid rewriting full queue snapshots on each checkpoint.
  */
-class PlayerRepository internal constructor(context: Context) {
+class PlayerRepository internal constructor(
+    context: Context,
+    private val statsRecorder: ListeningStatsRecorder = NoOpListeningStatsRecorder,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val commands = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val file = AtomicFile(File(context.filesDir, "player-queues-v1.bin"))
@@ -47,6 +50,7 @@ class PlayerRepository internal constructor(context: Context) {
     val state = mutableState.asStateFlow()
     private var engine: PlaybackEngine? = null
     private val restored = CompletableDeferred<Unit>()
+    private val listeningTracker = ListeningSessionTracker()
 
     init {
         scope.launch {
@@ -130,12 +134,30 @@ class PlayerRepository internal constructor(context: Context) {
         mutableState.value = mutableState.value.copy(connected = false, playing = false)
         checkpoint()
     }
+    private fun recordPlayAsync(event: RecordedPlayEvent) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { statsRecorder.recordPlay(event.track, event.listenedMs) }
+        }
+    }
+    private fun recordSkipAsync(track: QueueTrack) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { statsRecorder.recordSkip(track) }
+        }
+    }
     private fun capture(): QueueBook {
         val book = state.value.book
         val active = book.active
         val captured = if (active != null && engine != null) book.edit(active.id) { it.copy(positionMs = engine!!.positionMs) } else book
-        mutableState.value = state.value.copy(book = captured, playing = engine?.playing == true,
-            positionMs = captured.active?.positionMs ?: 0)
+        val playing = engine?.playing == true
+        val currentActive = captured.active
+        listeningTracker.observe(
+            queueId = currentActive?.id,
+            track = currentActive?.current,
+            positionMs = currentActive?.positionMs ?: 0L,
+            playing = playing,
+        )?.let(::recordPlayAsync)
+        mutableState.value = state.value.copy(book = captured, playing = playing,
+            positionMs = currentActive?.positionMs ?: 0)
         return captured
     }
     fun tick() { capture() }
@@ -223,7 +245,22 @@ class PlayerRepository internal constructor(context: Context) {
         q.reordered(sorted.map { t -> t.id })
     } }
     fun seek(position: Long) = change(seek = true) { b -> b.activeId?.let { id -> b.edit(id) { it.copy(positionMs = position.coerceAtLeast(0)) } } ?: b }
-    fun previous() = change(seek = true) { it.previous() }
+    fun previous() {
+        commands.trySend {
+            if (!state.value.ready) return@trySend
+            val before = capture()
+            val restarted = (before.active?.positionMs ?: 0L) > 5000L
+            val next = withContext(Dispatchers.Default) { before.previous().copy(revision = before.revision + 1) }
+            withContext(Dispatchers.IO) {
+                atomicWrite(file) { QueueCodec.write(next, it) }
+                progress.delete()
+            }
+            if (restarted) listeningTracker.onTrackRestarted()
+            mutableState.value = state.value.copy(book = next, error = null)
+            engine?.apply(next, null, true)
+            capture()
+        }
+    }
     fun playPause() {
         commands.trySend {
             if (state.value.ready) {
@@ -236,13 +273,28 @@ class PlayerRepository internal constructor(context: Context) {
     fun next(manual: Boolean = true) {
         commands.trySend {
             if (!state.value.ready) return@trySend
+            val wasPlaying = engine?.playing == true
             val before = capture()
             val transition = withContext(Dispatchers.Default) { before.ended(manual) }
             val result = transition.copy(book = transition.book.copy(revision = before.revision + 1))
+            val trackChanged = result.book.activeId != before.activeId ||
+                result.book.active?.currentId != before.active?.currentId
+            val repeated = !manual && !trackChanged &&
+                before.active?.policy?.songEnd == SongEnd.REPEAT && result.play
+            val events = listeningTracker.onAdvance(
+                queueId = before.active?.id,
+                track = before.active?.current,
+                positionMs = before.active?.positionMs ?: 0L,
+                playing = wasPlaying,
+                manualNext = manual,
+                transitioned = trackChanged || repeated,
+            )
+            events.recordedPlay?.let(::recordPlayAsync)
+            events.recordedSkip?.let(::recordSkipAsync)
             withContext(Dispatchers.IO) { atomicWrite(file) { QueueCodec.write(result.book, it) }; progress.delete() }
             mutableState.value = state.value.copy(book = result.book)
             engine?.apply(result.book, engine?.playing == true && result.play,
-                result.book.activeId != before.activeId || result.book.active?.currentId != before.active?.currentId || result.book.active?.positionMs != before.active?.positionMs)
+                trackChanged || result.book.active?.positionMs != before.active?.positionMs)
             capture()
         }
     }
@@ -253,7 +305,10 @@ class PlayerRepository internal constructor(context: Context) {
     companion object {
         @Volatile private var instance: PlayerRepository? = null
         fun get(context: Context): PlayerRepository = instance ?: synchronized(this) {
-            instance ?: PlayerRepository(context.applicationContext).also { instance = it }
+            instance ?: PlayerRepository(
+                context.applicationContext,
+                ListeningStatsRepository.get(context.applicationContext),
+            ).also { instance = it }
         }
         private fun atomicWrite(file: AtomicFile, write: (java.io.FileOutputStream) -> Unit) {
             val stream = file.startWrite()

@@ -35,6 +35,14 @@ data class BatchConfirmation(
     val requiresReconfirmation: Boolean,
 )
 
+sealed interface DirectBatchResult {
+    data class ReconfirmationRequired(val preview: BatchPreview) : DirectBatchResult
+    data class Completed(
+        val outcome: OperationOutcome,
+        val appliedPlan: BatchOperationPlan? = null,
+    ) : DirectBatchResult
+}
+
 data class MultiTargetRecoveryOutcome(
     val operationId: String,
     val state: JournalState,
@@ -126,6 +134,60 @@ class MultiTargetOperationCoordinator(
         )
     }
 
+    /**
+     * Reads each selected target once under the operation mutex, plans the batch, and executes
+     * immediately unless [requiresReconfirmation] flags a material change since the UI snapshot.
+     * If reconfirmation is required, the lock is released and confirmation later runs [apply],
+     * which still rereads every target fresh under the mutex.
+     */
+    suspend fun applyManyDirect(
+        action: BatchAction,
+        canonicalNormalizedTrackPaths: List<String>,
+        targets: List<PlaylistDocumentStorage>,
+        trackIdentityRedacted: String,
+        approvalSource: String,
+        requiresReconfirmation: (BatchOperationPlan) -> Boolean = { false },
+    ): DirectBatchResult = mutex.withLock {
+        if (journal.hasBlockingOperation()) {
+            return@withLock DirectBatchResult.Completed(
+                OperationOutcome.FailedSafe(null, "recovery-blocks-writes"),
+            )
+        }
+        val openedStorages = linkedMapOf<String, PlaylistDocumentStorage>()
+        val inputs = try {
+            targets.map { storage ->
+                openedStorages[storage.handle.documentIdentity] = storage
+                BatchTargetInput(
+                    storage.handle.documentIdentity,
+                    storage.handle.displayName,
+                    storage.readExact(),
+                )
+            }
+        } catch (failure: Throwable) {
+            return@withLock DirectBatchResult.Completed(
+                OperationOutcome.FailedSafe(null, code(failure)),
+            )
+        }
+        val plan = ManyTrackBatchOperationPlannerV2.plan(
+            action,
+            canonicalNormalizedTrackPaths,
+            inputs,
+        )
+        if (requiresReconfirmation(plan)) {
+            val preview = BatchPreview(
+                plan,
+                inputs.associate { it.documentIdentity to ExactByteBackupRepository.sha256(it.originalBytes) },
+                canonicalNormalizedTrackPaths,
+            )
+            return@withLock DirectBatchResult.ReconfirmationRequired(preview)
+        }
+        if (plan.changes.isEmpty()) {
+            return@withLock DirectBatchResult.Completed(OperationOutcome.Skipped("no-eligible-changes"))
+        }
+        val outcome = execute(plan, trackIdentityRedacted, approvalSource, null, openedStorages)
+        DirectBatchResult.Completed(outcome, plan)
+    }
+
     suspend fun apply(
         confirmed: BatchPreview,
         trackIdentityRedacted: String,
@@ -137,9 +199,12 @@ class MultiTargetOperationCoordinator(
         val changes = confirmed.plan.changes
         if (changes.isEmpty()) return@withLock OperationOutcome.Skipped("no-eligible-changes")
 
+        val openedStorages = linkedMapOf<String, PlaylistDocumentStorage>()
         val current = try {
             changes.associate { change ->
-                change.documentIdentity to storageResolver.open(change.documentIdentity).readExact()
+                val storage = storageResolver.open(change.documentIdentity)
+                openedStorages[change.documentIdentity] = storage
+                change.documentIdentity to storage.readExact()
             }
         } catch (failure: Throwable) {
             return@withLock OperationOutcome.FailedSafe(null, code(failure))
@@ -151,7 +216,7 @@ class MultiTargetOperationCoordinator(
         ) {
             return@withLock OperationOutcome.FailedSafe(null, "confirmation-stale")
         }
-        execute(confirmed.plan, trackIdentityRedacted, approvalSource, null)
+        execute(confirmed.plan, trackIdentityRedacted, approvalSource, null, openedStorages)
     }
 
     suspend fun undo(operationId: String): OperationOutcome = mutex.withLock {
@@ -221,6 +286,7 @@ class MultiTargetOperationCoordinator(
         trackIdentityRedacted: String,
         approvalSource: String,
         undoOf: String?,
+        openedStorages: Map<String, PlaylistDocumentStorage> = emptyMap(),
     ): OperationOutcome {
         val id = operationId()
         val now = clock.nowEpochMillis()
@@ -272,15 +338,21 @@ class MultiTargetOperationCoordinator(
             journal.updateOperation(id, JournalState.BACKED_UP, clock.nowEpochMillis())
             changes.forEachIndexed { order, change ->
                 failures.hit(FailurePoint.BEFORE_WRITE_INTENT)
-                journal.updateTarget(id, order, JournalState.WRITE_INTENT)
-                journal.updateOperation(id, JournalState.WRITE_INTENT, clock.nowEpochMillis())
+                journal.markWriteIntent(
+                    id,
+                    order,
+                    clock.nowEpochMillis(),
+                    updateOperationRow = order == 0,
+                )
                 failures.hit(FailurePoint.AFTER_WRITE_INTENT)
+                val storage = openedStorages[change.documentIdentity]
+                    ?: storageResolver.open(change.documentIdentity)
                 failures.hit(FailurePoint.BEFORE_WRITE)
-                storageResolver.open(change.documentIdentity).overwriteExact(change.expectedBytes)
+                storage.overwriteExact(change.expectedBytes)
                 failures.hit(FailurePoint.AFTER_WRITE)
                 journal.updateTarget(id, order, JournalState.WRITTEN)
                 failures.hit(FailurePoint.BEFORE_REREAD)
-                val reread = storageResolver.open(change.documentIdentity).readExact()
+                val reread = storage.readExact()
                 failures.hit(FailurePoint.AFTER_REREAD)
                 journal.updateTarget(id, order, JournalState.VERIFYING)
                 failures.hit(FailurePoint.BEFORE_VERIFY)

@@ -34,17 +34,31 @@ data class LibraryTrack(
         ?.substringBefore('/')
         ?.takeIf(String::isNotBlank)
         ?: "Unknown folder"
+
+    @Volatile
+    private var cachedCanonicalPath: Any? = UNINITIALIZED_CANONICAL_PATH
+
     val canonicalPlaylistPath: String?
-        get() = if (
-            identity.volumeName.equals("external_primary", true) ||
-            identity.volumeName.equals("external", true)
-        ) {
-            relativePath?.takeIf(String::isNotBlank)?.let {
-                PhonePathV1.normalize("$it/$displayName")
+        get() {
+            val cached = cachedCanonicalPath
+            if (cached !== UNINITIALIZED_CANONICAL_PATH) return cached as String?
+            val computed = if (
+                identity.volumeName.equals("external_primary", true) ||
+                identity.volumeName.equals("external", true)
+            ) {
+                relativePath?.takeIf(String::isNotBlank)?.let {
+                    PhonePathV1.normalize("$it/$displayName")
+                }
+            } else {
+                null
             }
-        } else {
-            null
+            cachedCanonicalPath = computed
+            return computed
         }
+
+    private companion object {
+        val UNINITIALIZED_CANONICAL_PATH = Any()
+    }
 }
 
 sealed interface MusicLibraryResult {

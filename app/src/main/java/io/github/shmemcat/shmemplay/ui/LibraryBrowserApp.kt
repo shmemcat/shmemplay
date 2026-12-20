@@ -167,6 +167,7 @@ fun LibraryBrowserApp(
     var editorTrackIds by rememberSaveable { mutableStateOf(listOf<String>()) }
     var membershipSubmitted by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showStats by rememberSaveable { mutableStateOf(false) }
     var showRules by rememberSaveable { mutableStateOf(false) }
     var showNewPlaylist by rememberSaveable { mutableStateOf(false) }
     var editingRecipeId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -337,17 +338,38 @@ fun LibraryBrowserApp(
     }
 
     val songPlayback = playerRepository?.let { repository -> SongPlaybackActions(repository, queueName = searchQueueName ?: "New queue", navigate = { kind, key ->
+        showStats = false
         sectionName = when(kind) { "Album" -> BrowserSection.ALBUMS.name; "Artist" -> BrowserSection.ARTISTS.name; else -> BrowserSection.GENRES.name }
         detailKind = when(kind) { "Album" -> DetailKind.ALBUM.name; "Artist" -> DetailKind.ARTIST.name; else -> DetailKind.GENRE.name }
         detailKey = key
     }) { track ->
+        showStats = false
         repository.create(searchQueueName ?: detailTitle(detail, state) ?: section.label, currentTracks, track)
         sectionName = BrowserSection.NOW_PLAYING.name
         detailKind = null
         detailKey = null
     } }
     CompositionLocalProvider(LocalSongPlayback provides songPlayback, LocalLibraryRefresh provides actions.refreshLibrary) {
-    Scaffold(
+    if (showStats) {
+        ListeningStatsScreen(
+            tracks = tracks,
+            playerRepository = playerRepository,
+            onEditPlaylists = { editorTrackIds = listOf(it.stableId) },
+            onOpenArtist = { artist ->
+                showStats = false
+                sectionName = BrowserSection.ARTISTS.name
+                detailKind = DetailKind.ARTIST.name
+                detailKey = artist
+            },
+            onNavigateToNowPlaying = {
+                showStats = false
+                sectionName = BrowserSection.NOW_PLAYING.name
+                detailKind = null
+                detailKey = null
+            },
+            onDismiss = { showStats = false },
+        )
+    } else Scaffold(
         modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).imePadding(),
         topBar = {
             Column {
@@ -574,7 +596,15 @@ fun LibraryBrowserApp(
     if (playerState.error != null && playerState.ready) AlertDialog(onDismissRequest = { playerRepository?.clearError() },
         title = { Text("Player") }, text = { Text(playerState.error) }, confirmButton = { TextButton(onClick = { playerRepository?.clearError() }) { Text("OK") } })
     if (showSettings) {
-        SettingsSheet(state, actions, onDismiss = { showSettings = false })
+        SettingsSheet(
+            state = state,
+            actions = actions,
+            onOpenListeningStats = {
+                showSettings = false
+                showStats = true
+            },
+            onDismiss = { showSettings = false },
+        )
     }
     renameDocumentUri?.let { uri ->
         val document = state.browserPlaylists.firstOrNull { it.document.uri.toString() == uri }?.document
@@ -1493,6 +1523,7 @@ internal fun SearchBar(query: String, onQueryChange: (String) -> Unit, onClear: 
 private fun SettingsSheet(
     state: LibraryBrowserState,
     actions: LibraryBrowserActions,
+    onOpenListeningStats: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(
@@ -1516,6 +1547,37 @@ private fun SettingsSheet(
                     ) {
                         Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         TextButton(onClick = onDismiss) { PlayerIcon(R.drawable.ic_x, "Close") }
+                    }
+                    Surface(
+                        onClick = onOpenListeningStats,
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 18.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Listening stats",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Text(
+                                    "Monthly & yearly Wrapped, top 5, and skip counter",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                            PlayerIcon(
+                                R.drawable.ic_chevron_down,
+                                null,
+                                Modifier.size(20.dp).rotate(-90f),
+                            )
+                        }
                     }
                     Text("Music folders", style = MaterialTheme.typography.titleMedium)
                 }
@@ -1578,15 +1640,20 @@ private fun MembershipEditor(
     var query by rememberSaveable { mutableStateOf("") }
     var selectedUris by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showCreate by rememberSaveable { mutableStateOf(false) }
-    val trackIds = tracks.mapTo(linkedSetOf(), LibraryTrack::stableId)
-    val memberships = PlaylistLibraryScanner.memberships(state.playlistScan.playlists, trackIds)
-        .filter { query.isBlank() || LibrarySearch.matches(it.snapshot.document.displayName, query) }
-        .filter { tab == 0 || it.containsAny }
-        .sortedWith(
-            compareByDescending<io.github.shmemcat.shmemplay.playlists.SelectionMembership> { it.containsAll }
-                .thenByDescending { it.containsAny }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.snapshot.document.displayName },
-        )
+    val trackIds = remember(tracks) { tracks.mapTo(linkedSetOf(), LibraryTrack::stableId) }
+    val allMemberships = remember(state.playlistScan.playlists, trackIds) {
+        PlaylistLibraryScanner.memberships(state.playlistScan.playlists, trackIds)
+    }
+    val memberships = remember(allMemberships, query, tab) {
+        allMemberships
+            .filter { query.isBlank() || LibrarySearch.matches(it.snapshot.document.displayName, query) }
+            .filter { tab == 0 || it.containsAny }
+            .sortedWith(
+                compareByDescending<io.github.shmemcat.shmemplay.playlists.SelectionMembership> { it.containsAll }
+                    .thenByDescending { it.containsAny }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.snapshot.document.displayName },
+            )
+    }
     Scaffold(
         topBar = {
             Surface(tonalElevation = 2.dp) {

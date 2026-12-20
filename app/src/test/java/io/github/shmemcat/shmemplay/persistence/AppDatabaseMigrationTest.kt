@@ -7,6 +7,7 @@ import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.sqlite.db.SupportSQLiteOpenHelper
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -75,7 +76,7 @@ class AppDatabaseMigrationTest {
         }
 
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .build()
         try {
             val alias = database.approvedAliasDao().all().single()
@@ -160,7 +161,7 @@ class AppDatabaseMigrationTest {
         }
 
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .build()
         try {
             val row = database.playlistOperationDao().get("op")!!
@@ -180,6 +181,100 @@ class AppDatabaseMigrationTest {
                 )
             }
             assertEquals(true, duplicateRejected.isFailure)
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun migrationThreeToFourPreservesDataAndSupportsPlaysAndResettableSkips() = runBlocking {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val name = "migration-${System.nanoTime()}.db"
+        val configuration = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(name)
+            .callback(
+                object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE `approved_alias` (
+                                `alias_id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                `evidence_fingerprint` BLOB NOT NULL,
+                                `target_volume_name` TEXT NOT NULL,
+                                `target_media_id` INTEGER NOT NULL,
+                                `target_display_name` TEXT NOT NULL,
+                                `target_size_bytes` INTEGER,
+                                `target_duration_ms` INTEGER,
+                                `created_at_epoch_ms` INTEGER NOT NULL,
+                                `last_validated_at_epoch_ms` INTEGER
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            "CREATE UNIQUE INDEX `index_approved_alias_evidence_fingerprint` " +
+                                "ON `approved_alias` (`evidence_fingerprint`)",
+                        )
+                        db.execSQL(
+                            "CREATE INDEX `index_approved_alias_target_volume_name_target_media_id` " +
+                                "ON `approved_alias` (`target_volume_name`, `target_media_id`)",
+                        )
+                        AppDatabase.MIGRATION_1_2.migrate(db)
+                        AppDatabase.MIGRATION_2_3.migrate(db)
+                    }
+
+                    override fun onUpgrade(
+                        db: SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                },
+            )
+            .build()
+        FrameworkSQLiteOpenHelperFactory().create(configuration).use { helper ->
+            helper.writableDatabase.execSQL(
+                """
+                INSERT INTO approved_alias (
+                    evidence_fingerprint, target_volume_name, target_media_id,
+                    target_display_name, created_at_epoch_ms
+                ) VALUES (?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf(byteArrayOf(7, 8), "external_primary", 99L, "keep.mp3", 1234L),
+            )
+        }
+
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
+            .addMigrations(AppDatabase.MIGRATION_3_4)
+            .build()
+        try {
+            assertEquals(99L, database.approvedAliasDao().all().single().targetMediaId)
+
+            val dao = database.listeningStatsDao()
+            dao.recordSkip("path:Music/a.mp3", "Song A", "Artist A", "Album A", 1000L)
+            dao.recordSkip("path:Music/a.mp3", "Song A", "Artist A", "Album A", 2000L)
+            dao.recordSkip("path:Music/b.mp3", "Song B", "Artist B", "Album B", 3000L)
+
+            dao.recordPlay(202611, "path:Music/a.mp3", "Song A", "Artist A", "Album A", 180_000L, 4000L)
+            dao.recordPlay(202612, "path:Music/a.mp3", "Song A", "Artist A", "Album A", 180_000L, 5000L)
+            dao.recordPlay(202612, "path:Music/a.mp3", "Song A", "Artist A", "Album A", 180_000L, 6000L)
+
+            val mostSkipped = dao.observeMostSkipped().first()
+            assertEquals(listOf("path:Music/a.mp3", "path:Music/b.mp3"), mostSkipped.map { it.trackKey })
+            assertEquals(listOf(2, 1), mostSkipped.map { it.skipCount })
+
+            assertEquals(listOf(202612, 202611), dao.observeAvailableMonths().first())
+            assertEquals(1, dao.observePlaysInRange(202611, 202611).first().single().playCount)
+            assertEquals(2, dao.observePlaysInRange(202612, 202612).first().single().playCount)
+            assertEquals(3, dao.getPlayCount("path:Music/a.mp3"))
+
+            // Resetting a single track's skips removes only that track.
+            dao.resetTrackSkips("path:Music/b.mp3")
+            assertEquals(listOf("path:Music/a.mp3"), dao.observeMostSkipped().first().map { it.trackKey })
+
+            // Resetting all skips clears the odometer without touching play history.
+            dao.resetAllSkips()
+            assertEquals(0, dao.observeMostSkipped().first().size)
+            assertEquals(3, dao.getPlayCount("path:Music/a.mp3"))
         } finally {
             database.close()
             context.deleteDatabase(name)

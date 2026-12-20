@@ -21,6 +21,7 @@ import io.github.shmemcat.shmemplay.persistence.AppDatabase
 import io.github.shmemcat.shmemplay.storage.CompanionTestPlaylistGate
 import io.github.shmemcat.shmemplay.storage.CompanionTestProvisionResult
 import io.github.shmemcat.shmemplay.storage.ExactByteBackupRepository
+import io.github.shmemcat.shmemplay.storage.PlaylistDocumentHandle
 import io.github.shmemcat.shmemplay.storage.TreePlaylistDocumentStorageFactory
 import io.github.shmemcat.shmemplay.tracks.ResolvedTrackIdentity
 import kotlinx.coroutines.Dispatchers
@@ -480,9 +481,9 @@ class PlaylistCoreViewModel(application: Application) : AndroidViewModel(applica
 
     private fun openDiscoveredStorage(documentIdentity: String) =
         (settings.revalidate() as? PlaylistTreeGrantState.Valid)?.let { grant ->
-            mutableState.value.playlists.asSequence()
-                .map { documentStorage.open(grant.treeUri, it) }
-                .firstOrNull { it.handle.documentIdentity == documentIdentity }
+            mutableState.value.playlists
+                .firstOrNull { PlaylistDocumentHandle.documentIdentity(it.uri) == documentIdentity }
+                ?.let { documentStorage.open(grant.treeUri, it) }
         } ?: error("playlist-document-not-discovered")
 
     private fun recover(active: CompanionTestOperationCoordinator) {
