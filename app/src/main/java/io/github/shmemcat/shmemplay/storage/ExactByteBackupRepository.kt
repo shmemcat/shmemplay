@@ -44,7 +44,7 @@ class ExactByteBackupRepository(context: Context) {
     }
 
     fun readVerified(name: String, expectedSha256: String): ByteArray {
-        require(name.matches(Regex("[A-Za-z0-9-]{1,64}(\\.target-[0-9]+)?\\.original"))) {
+        require(name.matches(BACKUP_NAME_PATTERN)) {
             "invalid-backup-name"
         }
         val bytes = File(directory, name).readBytes()
@@ -52,7 +52,23 @@ class ExactByteBackupRepository(context: Context) {
         return bytes
     }
 
+    /** Remove obsolete published backups while strictly preserving any [protectedNames]. */
+    fun pruneExcept(protectedNames: Set<String>): Int {
+        val files = directory.listFiles() ?: return 0
+        var deleted = 0
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (name.matches(BACKUP_NAME_PATTERN) && name !in protectedNames) {
+                if (file.delete()) deleted++
+            }
+        }
+        return deleted
+    }
+
     companion object {
+        private val BACKUP_NAME_PATTERN = Regex("[A-Za-z0-9-]{1,64}(\\.target-[0-9]+)?\\.original")
+
         fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
             .digest(bytes)
             .joinToString("") { "%02x".format(it) }

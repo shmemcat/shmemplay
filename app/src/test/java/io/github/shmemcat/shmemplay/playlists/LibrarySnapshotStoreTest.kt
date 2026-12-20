@@ -28,7 +28,10 @@ import java.nio.file.Files
 class LibrarySnapshotStoreTest {
     @Test fun cachesWithoutAlbumPositionsAreRebuilt() {
         val directory = Files.createTempDirectory("library-old-genres").toFile()
-        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun getFilesDir() = directory
+            override fun getNoBackupFilesDir() = directory
+        }
         try {
             for (version in listOf(1, 2, 3)) {
                 java.io.DataOutputStream(File(directory, "library-snapshot-v1.bin").outputStream()).use {
@@ -43,7 +46,10 @@ class LibrarySnapshotStoreTest {
 
     @Test fun cacheSurvivesRecreationAndPreservesEmptyLibraryAndOptionalMetadata() {
         val directory = Files.createTempDirectory("library-cache-test").toFile()
-        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun getFilesDir() = directory
+            override fun getNoBackupFilesDir() = directory
+        }
         try {
             val store = LibrarySnapshotStore(context)
             assertNull(store.load())
@@ -55,9 +61,40 @@ class LibrarySnapshotStoreTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun migratesLegacyFilesDirSnapshotToNoBackupDir() {
+        val legacyDir = Files.createTempDirectory("library-legacy-files").toFile()
+        val noBackupDir = Files.createTempDirectory("library-nobackup-files").toFile()
+        val legacyOnlyContext = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun getFilesDir() = legacyDir
+            override fun getNoBackupFilesDir() = legacyDir
+        }
+        val upgradedContext = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun getFilesDir() = legacyDir
+            override fun getNoBackupFilesDir() = noBackupDir
+        }
+        try {
+            val tracks = listOf(track(7))
+            val legacyStore = LibrarySnapshotStore(legacyOnlyContext)
+            legacyStore.save(LibrarySnapshot(tracks), legacyStore.generation)
+            assertTrue(File(legacyDir, "library-snapshot-v1.bin").exists())
+
+            val upgradedStore = LibrarySnapshotStore(upgradedContext)
+            assertEquals(tracks, upgradedStore.load()!!.tracks)
+            upgradedStore.save(LibrarySnapshot(tracks), upgradedStore.generation)
+            assertTrue(File(noBackupDir, "library-snapshot-v1.bin").exists())
+            assertFalse(File(legacyDir, "library-snapshot-v1.bin").exists())
+        } finally {
+            legacyDir.deleteRecursively()
+            noBackupDir.deleteRecursively()
+        }
+    }
+
     @Test fun invalidationRejectsAnOlderScanAndCorruptionRequestsRebuild() {
         val directory = Files.createTempDirectory("library-cache-invalid").toFile()
-        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun getFilesDir() = directory
+            override fun getNoBackupFilesDir() = directory
+        }
         try {
             val store = LibrarySnapshotStore(context)
             val oldGeneration = store.generation

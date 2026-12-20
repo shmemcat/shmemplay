@@ -5,12 +5,21 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import io.github.shmemcat.shmemplay.domain.PhonePathV1
-import io.github.shmemcat.shmemplay.domain.Genres
-import io.github.shmemcat.shmemplay.domain.AudioTextTags
 import io.github.shmemcat.shmemplay.domain.Artists
+import io.github.shmemcat.shmemplay.domain.AudioTextTags
+import io.github.shmemcat.shmemplay.domain.Genres
+import io.github.shmemcat.shmemplay.domain.PRIMARY_STORAGE_ROOT
+import io.github.shmemcat.shmemplay.domain.PhonePathV1
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 data class LibraryTrack(
     val identity: MediaStoreIdentity,
@@ -78,19 +87,39 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
         if (!AudioPermissionPolicy.isGranted(context)) {
             return@withContext MusicLibraryResult.PermissionRequired
         }
-        runCatching {
+        try {
             val tracks = buildList {
                 externalVolumes().forEach { volume -> addAll(queryVolume(volume)) }
             }.distinctBy(LibraryTrack::identity)
                 .sortedWith(trackComparator)
             MusicLibraryResult.Success(tracks)
-        }.getOrElse { MusicLibraryResult.Failed(it.safeLibraryReason()) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            MusicLibraryResult.Failed(failure.safeLibraryReason())
+        }
     }
 
-    private fun queryVolume(volume: String): List<LibraryTrack> {
+    private data class RawMediaRow(
+        val effectiveVolume: String,
+        val id: Long,
+        val contentUri: Uri,
+        val displayName: String,
+        val relativePath: String?,
+        val title: String,
+        val rawArtist: String,
+        val album: String,
+        val rawGenre: String,
+        val durationMs: Long,
+        val albumId: Long?,
+        val trackNumber: Int?,
+        val discNumber: Int?,
+    )
+
+    private suspend fun queryVolume(volume: String): List<LibraryTrack> = coroutineScope {
         val collection = MediaStore.Audio.Media.getContentUri(volume)
         val genres = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) emptyMap() else queryGenres(volume)
-        return buildList {
+        val rawRows = buildList {
             resolver.query(
                 collection,
                 projection(),
@@ -100,14 +129,22 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
                     "${MediaStore.MediaColumns._ID} ASC",
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
+                    coroutineContext.ensureActive()
                     val id = cursor.long(MediaStore.MediaColumns._ID) ?: continue
+                    var effectiveVolume = volume
                     val relativePath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         cursor.string(MediaStore.MediaColumns.RELATIVE_PATH)
                     } else {
-                        cursor.string(MediaStore.MediaColumns.DATA)
-                            ?.substringBeforeLast('/', "")
-                            ?.let(PhonePathV1::normalize)
-                            ?.let { if (it.isEmpty()) null else "$it/" }
+                        val rawData = cursor.string(MediaStore.MediaColumns.DATA)
+                        val dir = rawData?.substringBeforeLast('/', "")
+                        if (rawData != null && !rawData.startsWith(PRIMARY_STORAGE_ROOT, ignoreCase = true)) {
+                            // On Android 8-9, non-primary SD card paths share the "external" volume name;
+                            // isolate them so they are never treated as /storage/emulated/0/ canonical paths.
+                            effectiveVolume = "external_removable"
+                            dir?.let(PhonePathV1::normalize)?.let { if (it.isEmpty()) null else "$it/" }
+                        } else {
+                            dir?.let(PhonePathV1::normalize)?.let { if (it.isEmpty()) null else "$it/" }
+                        }
                     }
                     val displayName = cursor.string(MediaStore.MediaColumns.DISPLAY_NAME).orEmpty()
                     // MediaStore packs the disc into the thousands of TRACK on older Android versions.
@@ -115,25 +152,23 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
                     val discNumber = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         cursor.long(MediaStore.Audio.AudioColumns.DISC_NUMBER)?.toInt()?.takeIf { it > 0 }
                     } else null
-                    val embedded = readTags(ContentUris.withAppendedId(collection, id), displayName)
-                    val artist = Artists.join(Artists.credits(embedded.artists.ifEmpty {
-                        Artists.split(cursor.string(MediaStore.Audio.AudioColumns.ARTIST).orEmpty())
-                    })).ifEmpty { "Unknown artist" }
-                    val genre = Genres.join(embedded.genres.ifEmpty {
-                        Genres.split(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) cursor.string(MediaStore.Audio.AudioColumns.GENRE).orEmpty() else genres[id].orEmpty())
-                    }).ifEmpty { "Unknown genre" }
                     add(
-                        LibraryTrack(
-                            identity = MediaStoreIdentity(volume, id),
+                        RawMediaRow(
+                            effectiveVolume = effectiveVolume,
+                            id = id,
                             contentUri = ContentUris.withAppendedId(collection, id),
                             displayName = displayName,
                             relativePath = relativePath,
                             title = cursor.string(MediaStore.Audio.AudioColumns.TITLE)
                                 .cleanUnknown("Unknown title", displayName.substringBeforeLast('.')),
-                            artist = artist,
+                            rawArtist = cursor.string(MediaStore.Audio.AudioColumns.ARTIST).orEmpty(),
                             album = cursor.string(MediaStore.Audio.AudioColumns.ALBUM)
                                 .cleanUnknown("Unknown album"),
-                            genre = genre,
+                            rawGenre = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                cursor.string(MediaStore.Audio.AudioColumns.GENRE).orEmpty()
+                            } else {
+                                genres[id].orEmpty()
+                            },
                             durationMs = cursor.long(MediaStore.Audio.AudioColumns.DURATION) ?: 0L,
                             albumId = cursor.long(MediaStore.Audio.AudioColumns.ALBUM_ID),
                             trackNumber = albumPosition?.rem(1000)?.takeIf { it > 0 },
@@ -143,13 +178,48 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
                 }
             } ?: error("media provider returned no library cursor")
         }
+        val semaphore = Semaphore(MAX_CONCURRENT_TAG_READS)
+        rawRows.map { row ->
+            async(Dispatchers.IO) {
+                coroutineContext.ensureActive()
+                val embedded = if (hasReadableEmbeddedTags(row.displayName)) {
+                    semaphore.withPermit {
+                        coroutineContext.ensureActive()
+                        readTags(row.contentUri)
+                    }
+                } else {
+                    AudioTextTags.Values()
+                }
+                val artist = Artists.join(
+                    Artists.credits(embedded.artists.ifEmpty { Artists.split(row.rawArtist) }),
+                ).ifEmpty { "Unknown artist" }
+                val genre = Genres.join(
+                    embedded.genres.ifEmpty { Genres.split(row.rawGenre) },
+                ).ifEmpty { "Unknown genre" }
+                LibraryTrack(
+                    identity = MediaStoreIdentity(row.effectiveVolume, row.id),
+                    contentUri = row.contentUri,
+                    displayName = row.displayName,
+                    relativePath = row.relativePath,
+                    title = row.title,
+                    artist = artist,
+                    album = row.album,
+                    genre = genre,
+                    durationMs = row.durationMs,
+                    albumId = row.albumId,
+                    trackNumber = row.trackNumber,
+                    discNumber = row.discNumber,
+                )
+            }
+        }.awaitAll()
     }
 
-    private fun readTags(uri: Uri, name: String): AudioTextTags.Values {
-        return if (name.substringAfterLast('.').lowercase() in setOf("mp3", "flac", "ogg", "opus", "oga")) {
-            runCatching { resolver.openInputStream(uri)?.buffered()?.use(AudioTextTags::read) }.getOrNull() ?: AudioTextTags.Values()
-        } else AudioTextTags.Values()
-    }
+    private fun hasReadableEmbeddedTags(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase(Locale.ROOT) in EMBEDDED_TAG_EXTENSIONS
+
+    private fun readTags(uri: Uri): AudioTextTags.Values =
+        runCatching { resolver.openInputStream(uri)?.buffered()?.use(AudioTextTags::read) }
+            .getOrNull() ?: AudioTextTags.Values()
 
     private fun queryGenres(volume: String): Map<Long, String> = runCatching {
         val result = linkedMapOf<Long, MutableList<String>>()
@@ -224,6 +294,8 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
     }
 
     private companion object {
+        const val MAX_CONCURRENT_TAG_READS = 4
+        val EMBEDDED_TAG_EXTENSIONS = setOf("mp3", "flac", "ogg", "opus", "oga")
         val trackComparator = compareBy<LibraryTrack, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
             .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artist }
             .thenBy { it.stableId }

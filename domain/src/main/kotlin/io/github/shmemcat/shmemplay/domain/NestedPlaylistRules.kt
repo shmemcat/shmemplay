@@ -53,7 +53,9 @@ object NestedPlaylistRules {
                 is PlaylistRuleNode.Metadata -> {
                     fields += n.field
                     if (n.operator != RuleOperator.HAS_NO_VALUE) {
-                        require(n.values.isNotEmpty() && n.values.all { it.isNotBlank() }) { "Choose a value for every rule." }
+                        require(n.values.isNotEmpty() && n.values.all { it.isNotBlank() && normalize(it).isNotEmpty() }) {
+                            "Choose a value for every rule."
+                        }
                         require(n.operator == RuleOperator.IS_ANY_OF || n.values.size == 1) { "Choose one value for this condition." }
                     }
                 }
@@ -66,7 +68,9 @@ object NestedPlaylistRules {
         validate(node, 0)
         val unknown = sources(node).filterNot(memberships::containsKey).toSet()
         if (unknown.isNotEmpty()) return RecipeEvaluation.UnknownSources(unknown)
-        require(fields.isEmpty() || universe.all(metadata::containsKey)) { "Song metadata is unavailable. Refresh the library." }
+        require((fields.isEmpty() && !excludeDuplicates) || universe.all(metadata::containsKey)) {
+            "Song metadata is unavailable. Refresh the library."
+        }
         val normalized = fields.associateWith { field -> metadata.mapValues { it.value.values(field).map(::normalize) } }
         fun compile(n: PlaylistRuleNode): (String) -> Boolean = when (n) {
             is PlaylistRuleNode.Membership -> { id -> (id in memberships.getValue(n.source)) == n.present }
@@ -99,9 +103,11 @@ object NestedPlaylistRules {
         return RecipeEvaluation.Success(universe.filterTo(linkedSetOf()) { id ->
             if (!matches(id)) false else if (!excludeDuplicates) true else {
                 val track = metadata[id]
-                // Missing tags must never collapse unrelated files into a single song.
-                if (track == null || track.title.isBlank() || track.artist.isBlank()) true
-                else seen.add(normalize(track.title) to normalize(track.artist))
+                // Missing or sentinel tags must never collapse unrelated files into a single song.
+                val title = track?.title?.takeUnless { it.isBlank() || it == "<unknown>" || it == "Unknown title" }
+                val artist = track?.artist?.takeUnless { it.isBlank() || it == "<unknown>" || it == "Unknown artist" }
+                if (title == null || artist == null) true
+                else seen.add(normalize(title) to normalize(artist))
             }
         })
     }

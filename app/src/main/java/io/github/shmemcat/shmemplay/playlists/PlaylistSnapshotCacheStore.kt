@@ -23,13 +23,17 @@ internal data class CachedPlaylistPaths(
  * Write paths never rely on this cache and always reread target documents directly from SAF.
  */
 internal class PlaylistSnapshotCacheStore(context: Context) {
-    private val file = File(context.filesDir, "playlist-snapshot-cache-v1.bin")
-    private val lock = Any()
+    private val file = File(context.noBackupFilesDir, CACHE_FILE_NAME)
+    private val legacyFile = File(context.filesDir, CACHE_FILE_NAME)
 
     fun load(expectedTreeUri: String): Map<String, CachedPlaylistPaths> = synchronized(lock) {
-        if (!file.exists()) return@synchronized emptyMap()
+        val source = when {
+            file.exists() -> file
+            legacyFile.exists() -> legacyFile
+            else -> return@synchronized emptyMap()
+        }
         runCatching {
-            FileInputStream(file).use { stream ->
+            FileInputStream(source).use { stream ->
                 val input = DataInputStream(stream.buffered(64 * 1024))
                 require(input.readInt() == MAGIC && input.readInt() == VERSION)
                 if (input.readUTF() != expectedTreeUri) return@use emptyMap()
@@ -93,6 +97,7 @@ internal class PlaylistSnapshotCacheStore(context: Context) {
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
+            if (legacyFile.exists() && legacyFile != file) legacyFile.delete()
         } finally {
             if (temp.exists()) temp.delete()
         }
@@ -100,11 +105,14 @@ internal class PlaylistSnapshotCacheStore(context: Context) {
 
     fun clear() = synchronized(lock) {
         file.delete()
+        if (legacyFile != file) legacyFile.delete()
     }
 
     private fun DataInputStream.count(max: Int): Int = readInt().also { require(it in 0..max) }
 
     companion object {
+        private val lock = Any()
+        private const val CACHE_FILE_NAME = "playlist-snapshot-cache-v1.bin"
         private const val MAGIC = 0x53485031 // "SHP1"
         private const val VERSION = 1
         private const val MAX_PLAYLISTS = 10_000

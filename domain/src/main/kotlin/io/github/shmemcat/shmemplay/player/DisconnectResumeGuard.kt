@@ -6,7 +6,8 @@ class DisconnectResumeGuard {
     fun disconnected(queue: String?, entry: String?) { ticket = if(queue != null && entry != null) queue to entry else null }
     fun invalidate() { ticket = null }
     fun consume(queue: String?, entry: String?, enabled: Boolean): Boolean {
-        val allowed = enabled && ticket != null && ticket == queue to entry
+        if (!enabled) return false
+        val allowed = ticket != null && ticket == queue to entry
         ticket = null
         return allowed
     }

@@ -3,34 +3,51 @@ package io.github.shmemcat.shmemplay.domain
 import java.text.Normalizer
 
 const val PRIMARY_STORAGE_ROOT = "/storage/emulated/0/"
+private const val PRIMARY_STORAGE_RELATIVE_ROOT = "storage/emulated/0"
+private const val PRIMARY_STORAGE_RELATIVE_PREFIX = "storage/emulated/0/"
+
+internal fun isAsciiWhitespace(ch: Char): Boolean =
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\u000B' || ch == '\u000C'
+
+internal fun String.trimAscii(): String = trim(::isAsciiWhitespace)
+
+internal fun String.isAsciiBlank(): Boolean = all(::isAsciiWhitespace)
+
+internal fun isAsciiString(value: String): Boolean {
+    for (index in 0 until value.length) {
+        if (value[index].code >= 0x80) return false
+    }
+    return true
+}
+
+internal fun nfcNormalize(value: String): String =
+    if (isAsciiString(value)) value else Normalizer.normalize(value, Normalizer.Form.NFC)
 
 object PhonePathV1 {
     fun normalize(value: String?): String? {
-        if (value.isNullOrBlank()) return null
-        val trimmed = value.trim()
+        if (value == null || value.isAsciiBlank()) return null
+        val trimmed = value.trimAscii()
         val slashed = if ('\\' in trimmed) trimmed.replace('\\', '/') else trimmed
-        var path = if (isAscii(slashed)) slashed else Normalizer.normalize(slashed, Normalizer.Form.NFC)
-        while (path.startsWith("./")) path = path.substring(2)
-        if (path.startsWith(PRIMARY_STORAGE_ROOT, ignoreCase = true)) {
-            path = path.substring(PRIMARY_STORAGE_ROOT.length)
-        }
-        if (isCleanRelativeSegments(path)) return path
-        val segments = ArrayDeque<String>()
-        path.split('/').forEach { segment ->
-            when (segment) {
-                "", "." -> Unit
-                ".." -> if (segments.isNotEmpty()) segments.removeLast()
-                else -> segments.addLast(segment)
+        val nfc = nfcNormalize(slashed)
+        val collapsed = if (isCleanRelativeSegments(nfc)) {
+            nfc
+        } else {
+            val segments = ArrayDeque<String>()
+            nfc.split('/').forEach { segment ->
+                when (segment) {
+                    "", "." -> Unit
+                    ".." -> if (segments.isNotEmpty()) segments.removeLast()
+                    else -> segments.addLast(segment)
+                }
             }
+            segments.joinToString("/")
         }
-        return segments.joinToString("/")
-    }
-
-    private fun isAscii(value: String): Boolean {
-        for (index in 0 until value.length) {
-            if (value[index].code >= 0x80) return false
+        return when {
+            collapsed.startsWith(PRIMARY_STORAGE_RELATIVE_PREFIX, ignoreCase = true) ->
+                collapsed.substring(PRIMARY_STORAGE_RELATIVE_PREFIX.length)
+            collapsed.equals(PRIMARY_STORAGE_RELATIVE_ROOT, ignoreCase = true) -> ""
+            else -> collapsed
         }
-        return true
     }
 
     private fun isCleanRelativeSegments(path: String): Boolean {
@@ -72,7 +89,10 @@ object VolumeAwareComparison {
 
 object CanonicalAbsolutePrimaryPathPlan {
     fun generate(normalizedPath: String): String {
-        require(normalizedPath.isNotBlank()) { "Path must not be blank" }
+        require(!normalizedPath.isAsciiBlank()) { "Path must not be blank" }
+        require('\r' !in normalizedPath && '\n' !in normalizedPath && '\u0000' !in normalizedPath) {
+            "Path must not contain line breaks or NUL"
+        }
         require(PhonePathV1.normalize(normalizedPath) == normalizedPath) {
             "Path must already be phone-path-v1 canonical"
         }

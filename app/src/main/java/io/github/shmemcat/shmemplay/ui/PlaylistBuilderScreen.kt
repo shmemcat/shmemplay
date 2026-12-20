@@ -151,7 +151,7 @@ private fun valueLabel(rule: PlaylistRuleNode, sources: List<PlaylistSnapshot>):
                     FastScrollableLazyColumn(listState, rows.size, null, true) {
                         items(rows, key = { it.stableId }) { track ->
                             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                                AlbumArtwork(track, false)
+                                AlbumArtwork(track, false, Modifier.size(44.dp))
                                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                     Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(track.artist, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -195,7 +195,13 @@ private fun valueLabel(rule: PlaylistRuleNode, sources: List<PlaylistSnapshot>):
                         Text("Preview"); PlayerIcon(R.drawable.ic_chevron_down, null, Modifier.rotate(-90f).size(18.dp))
                     }
                     Button(enabled = draft.name.isNotBlank() && preview != null && preview.error == null && !state.busy && !submitted,
-                        onClick = { actions.clearMutationMessage(); submitted = true; actions.createNestedPlaylist(draft.name, draft.rule, draft.live, initial?.id, draft.excludeDuplicates) },
+                        onClick = {
+                            if (!state.busy && !submitted) {
+                                actions.clearMutationMessage()
+                                submitted = true
+                                actions.createNestedPlaylist(draft.name, draft.rule, draft.live, initial?.id, draft.excludeDuplicates)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(9.dp)) {
                         if (submitted) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Text(if (initial == null) "Create playlist" else if (draft.live) "Save changes" else "Create snapshot")
                     }

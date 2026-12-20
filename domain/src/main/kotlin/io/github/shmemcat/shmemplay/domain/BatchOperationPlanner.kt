@@ -51,7 +51,7 @@ object BatchOperationPlannerV1 {
         targets: List<BatchTargetInput>,
     ): BatchOperationPlan {
         val generatedPath = CanonicalAbsolutePrimaryPathPlan.generate(canonicalNormalizedTrackPath)
-        val targetKey = canonicalNormalizedTrackPath.lowercase()
+        val targetPath = canonicalNormalizedTrackPath
         require(targets.map { it.documentIdentity }.distinct().size == targets.size) {
             "duplicate-document-identity"
         }
@@ -65,7 +65,7 @@ object BatchOperationPlannerV1 {
                 )
             } else {
                 val indexes = profile.paths.indices.filter {
-                    profile.paths[it].substring(PRIMARY_STORAGE_ROOT.length).equals(targetKey, ignoreCase = true)
+                    profile.paths[it].substring(PRIMARY_STORAGE_ROOT.length).equals(targetPath, ignoreCase = true)
                 }
                 val expectedPaths = when (action) {
                     BatchAction.ADD_ONE ->
@@ -75,7 +75,7 @@ object BatchOperationPlannerV1 {
                             profile.paths
                         } else {
                             profile.paths.filterNot {
-                                it.substring(PRIMARY_STORAGE_ROOT.length).equals(targetKey, ignoreCase = true)
+                                it.substring(PRIMARY_STORAGE_ROOT.length).equals(targetPath, ignoreCase = true)
                             }
                         }
                 }

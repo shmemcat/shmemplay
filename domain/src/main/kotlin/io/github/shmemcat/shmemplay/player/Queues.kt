@@ -59,8 +59,13 @@ data class MusicQueue(
 
     /** Moving a block reconciles both orders; unshuffle cannot lose additions or resurrect removals. */
     fun insert(tracks: List<QueueTrack>, afterCurrent: Boolean): MusicQueue {
-        val block = tracks.distinctBy { it.id }.filterNot { afterCurrent && it.id == currentId }
-        if (block.isEmpty()) return this
+        val unique = tracks.distinctBy { it.id }
+        val block = unique.filterNot { it.id == currentId }
+        val byId = (entries + unique).associateBy { it.id }
+        if (block.isEmpty()) {
+            val refreshed = entries.map { byId.getValue(it.id) }
+            return if (refreshed == entries) this else copy(entries = refreshed)
+        }
         val ids = block.mapTo(hashSetOf()) { it.id }
         fun moved(order: List<String>): List<String> {
             val remainder = order.filterNot(ids::contains).toMutableList()
@@ -68,7 +73,6 @@ data class MusicQueue(
             remainder.addAll(anchor, block.map { it.id })
             return remainder
         }
-        val byId = (block + entries).associateBy { it.id }
         val next = moved(entries.map { it.id }).map(byId::getValue)
         return copy(entries = next, originalOrder = moved(originalOrder), currentId = currentId ?: next.firstOrNull()?.id)
     }
@@ -121,7 +125,7 @@ data class QueueBook(
     fun activate(id: String, entryId: String? = null): QueueBook {
         val q = queues.firstOrNull { it.id == id } ?: return this
         val entry = entryId ?: q.current?.takeUnless { it.unavailable }?.id ?: q.entries.firstOrNull { !it.unavailable }?.id
-        if (entry != null && q.entries.none { it.id == entry }) return this
+        if (entry != null && q.entries.none { it.id == entry && !it.unavailable }) return this
         return edit(id) { it.positioned(entry, if (entryId == null && entry == q.currentId) q.positionMs else 0) }.copy(activeId = id)
     }
     fun delete(id: String): QueueBook {
@@ -172,14 +176,15 @@ data class QueueBook(
                 QueueTransition(book.edit(q.id) { it.positioned(first?.id) }, autoplay && first != null)
             }
             QueueEnd.NEXT_QUEUE -> {
-                val index = queues.indexOfFirst { it.id == q.id }
-                val candidates = queues.drop(index + 1) + if (q.policy.wrapQueues) queues.take(index + 1) else emptyList()
+                val index = book.queues.indexOfFirst { it.id == q.id }
+                val candidates = book.queues.drop(index + 1) + if (q.policy.wrapQueues) book.queues.take(index + 1) else emptyList()
                 val destination = candidates.firstOrNull { it.entries.any { t -> !t.unavailable } }
                     ?: return QueueTransition(book, false)
-                val resumeId = destination.current?.takeUnless { it.unavailable }?.id
-                val targetId = if (q.policy.resumeNext) resumeId ?: destination.entries.first { !it.unavailable }.id
-                    else destination.entries.first { !it.unavailable }.id
-                val position = if (q.policy.resumeNext && targetId == resumeId) destination.positionMs else 0
+                val selfWrap = destination.id == q.id
+                val firstPlayable = destination.entries.first { !it.unavailable }.id
+                val resumeId = if (selfWrap) null else destination.current?.takeUnless { it.unavailable }?.id
+                val targetId = if (!selfWrap && q.policy.resumeNext) resumeId ?: firstPlayable else firstPlayable
+                val position = if (!selfWrap && q.policy.resumeNext && targetId == resumeId) destination.positionMs else 0
                 QueueTransition(book.edit(destination.id) { it.positioned(targetId, position) }.copy(activeId = destination.id), autoplay)
             }
         }

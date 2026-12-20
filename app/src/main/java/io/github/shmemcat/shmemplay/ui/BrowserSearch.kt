@@ -201,7 +201,18 @@ internal fun searchBrowser(request: BrowserSearchRequest, checkCancelled: () -> 
     val detail = request.detail
     if (detail != null) {
         if (detail.kind != DetailKind.PLAYLIST) {
-            val group = library.groups[detail.kind].orEmpty().firstOrNull { it.name == detail.key }
+            val kindGroups = library.groups[detail.kind].orEmpty()
+            val group = kindGroups.firstOrNull { it.name == detail.key }
+                ?: if (detail.kind == DetailKind.ARTIST) {
+                    val caseInsensitive = kindGroups.filter { it.name.equals(detail.key, ignoreCase = true) }
+                    if (caseInsensitive.isNotEmpty()) {
+                        BrowserLibraryIndex.Group(
+                            detail.key,
+                            SearchText.normalize(detail.key),
+                            caseInsensitive.flatMap { it.tracks }.distinctBy(LibraryTrack::stableId),
+                        )
+                    } else null
+                } else null
             val songs = group?.let { if (query.matches(it.normalized)) it.tracks else matched(it.tracks) }.orEmpty()
             return result(if (detail.kind == DetailKind.ALBUM) sortTracks(songs, request.trackSort, { it }, LibraryTrack::title) else songs)
         }

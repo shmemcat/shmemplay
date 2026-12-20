@@ -66,6 +66,16 @@ class MetadataPlaylistRulesTest {
         assertEquals(RecipeEvaluation.UnknownSources(setOf("missing")), evaluate(rule))
     }
     @Test(expected = IllegalArgumentException::class) fun emptyMultiValueRuleIsRejected() { evaluate(PlaylistRuleNode.Metadata(RuleField.ARTIST, RuleOperator.IS_ANY_OF)) }
+    @Test(expected = IllegalArgumentException::class) fun combiningMarkOnlyRuleIsRejected() {
+        evaluate(PlaylistRuleNode.Metadata(RuleField.ARTIST, RuleOperator.CONTAINS, listOf("\u0301")))
+    }
+    @Test(expected = IllegalArgumentException::class) fun dedupeRequiresMetadataEvenForMembershipOnlyRules() {
+        NestedPlaylistRules.evaluate(setOf("a", "b"), mapOf("fav" to setOf("a", "b")), PlaylistRuleNode.Membership("fav"), emptyMap(), excludeDuplicates = true)
+    }
+    @Test fun unknownArtistSentinelDoesNotCollapseUnrelatedSongs() {
+        val data = mapOf("a" to RuleTrackMetadata("Track 1", "Unknown artist", ""), "b" to RuleTrackMetadata("Track 1", "<unknown>", ""))
+        assertEquals(RecipeEvaluation.Success(data.keys), NestedPlaylistRules.evaluate(data.keys, emptyMap(), PlaylistRuleNode.Metadata(RuleField.TITLE, RuleOperator.IS, listOf("Track 1")), data, true))
+    }
     @Test(expected = IllegalArgumentException::class) fun textRulesRequireAvailableMetadata() {
         NestedPlaylistRules.evaluate(setOf("a"), emptyMap(), PlaylistRuleNode.Metadata(RuleField.ARTIST, RuleOperator.IS_NOT, listOf("X")))
     }

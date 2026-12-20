@@ -8,7 +8,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.heightIn
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
@@ -67,14 +69,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,25 +112,25 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.shmemcat.shmemplay.domain.BatchAction
-import io.github.shmemcat.shmemplay.domain.PlaylistRule
-import io.github.shmemcat.shmemplay.domain.RecipeMatch
 import io.github.shmemcat.shmemplay.playlists.BrowserMutationState
 import io.github.shmemcat.shmemplay.playlists.LibraryBrowserState
 import io.github.shmemcat.shmemplay.playlists.PlaylistDocument
 import io.github.shmemcat.shmemplay.playlists.PlaylistLibraryScanner
 import io.github.shmemcat.shmemplay.playlists.PlaylistSnapshot
 import io.github.shmemcat.shmemplay.playlists.PlaylistTreeGrantState
-import io.github.shmemcat.shmemplay.playlists.SavedPlaylistRecipe
 import io.github.shmemcat.shmemplay.tracks.LibrarySearch
 import io.github.shmemcat.shmemplay.tracks.LibrarySelection
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import io.github.shmemcat.shmemplay.tracks.FastScrollIndex
 import io.github.shmemcat.shmemplay.tracks.FastScrollTarget
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
@@ -141,10 +144,11 @@ data class LibraryBrowserActions(
     val confirmMutation: () -> Unit = {},
     val createPlaylist: (String, List<LibraryTrack>) -> Unit = { _, _ -> },
     val createNestedPlaylist: (String, io.github.shmemcat.shmemplay.domain.PlaylistRuleNode, Boolean, String?, Boolean) -> Unit = { _, _, _, _, _ -> },
-    val createRulePlaylist: (String, RecipeMatch, List<PlaylistRule>) -> Unit = { _, _, _ -> },
-    val rerunRecipe: (SavedPlaylistRecipe) -> Unit = {},
     val renamePlaylist: (PlaylistDocument, String) -> Unit = { _, _ -> },
     val deletePlaylist: (PlaylistDocument) -> Unit = {},
+    val retryRecovery: () -> Unit = {},
+    val forceRestoreBlockedOperation: (String) -> Unit = {},
+    val undoOperation: (String) -> Unit = {},
     val clearMutationMessage: () -> Unit = {},
 )
 
@@ -211,12 +215,12 @@ fun LibraryBrowserApp(
         BrowserSection.PLAYLISTS -> playlistsScrollState
     }
     // Selection changes frequently. Keep library-wide filtering, indexing, and sorting out of that hot path.
-    val tracks = remember(state.allTracks, state.includedFolderRoots) {
-        state.allTracks.filter { it.folderRoot in state.includedFolderRoots }
+    val tracks = state.tracks
+    val playlists = state.browserPlaylists
+    val tracksById by produceState<Map<String, LibraryTrack>>(emptyMap(), tracks) {
+        value = withContext(Dispatchers.Default) { tracks.associateBy(LibraryTrack::stableId) }
     }
-    val playlists = remember(state.playlistScan, state.livePlaylists) { state.browserPlaylists }
-    val tracksById = remember(tracks) { tracks.associateBy(LibraryTrack::stableId) }
-    val queueTracksById = remember(playerState.book.queues.map { it.entries }, selectedIds, editorTrackIds) {
+    val queueTracksById = remember(playerState.book.queues, selectedIds, editorTrackIds) {
         val needed = (selectedIds + editorTrackIds).toHashSet()
         if (needed.isEmpty()) emptyMap() else playerState.book.queues.asSequence().flatMap { it.entries.asSequence() }
             .filter { it.id in needed }.associate { it.id to it.toLibraryTrack() }
@@ -308,8 +312,10 @@ fun LibraryBrowserApp(
     }
 
     LaunchedEffect(tracks) {
-        val available = tracks.mapTo(hashSetOf(), LibraryTrack::stableId)
-        selectedIds = selectedIds.filter { it in available || it in queueTracksById }
+        if (selectedIds.isNotEmpty()) {
+            val available = withContext(Dispatchers.Default) { tracks.mapTo(hashSetOf(), LibraryTrack::stableId) }
+            selectedIds = selectedIds.filter { it in available || it in queueTracksById }
+        }
     }
     LaunchedEffect(query, trackSort) {
         songsScrollState.scrollToItem(0)
@@ -352,7 +358,7 @@ fun LibraryBrowserApp(
     CompositionLocalProvider(LocalSongPlayback provides songPlayback, LocalLibraryRefresh provides actions.refreshLibrary) {
     if (showStats) {
         ListeningStatsScreen(
-            tracks = tracks,
+            tracks = state.allTracks,
             playlists = playlists,
             playerRepository = playerRepository,
             onEditPlaylists = { editorTrackIds = listOf(it.stableId) },
@@ -529,11 +535,23 @@ fun LibraryBrowserApp(
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
                 playerSection && playerRepository != null -> {
-                    if (!playerState.ready || !playerState.connected) Loading(playerState.error ?: "Connecting player…")
-                    else if (section == BrowserSection.NOW_PLAYING) NowPlayingScreen(playerState, playerRepository) { editorTrackIds = listOf(it.stableId) }
-                    else QueuesScreen(playerState, playerRepository, { editorTrackIds = listOf(it.stableId) }, actions.createPlaylist,
-                        queueQuery, projection.queueRows, projection.loading, selectedSet, { id -> selectedIds = if (id in selectedSet) selectedIds - id else selectedIds + id },
-                        { id -> if (id !in selectedSet) selectedIds = selectedIds + id })
+                    when {
+                        playerState.corruptStore -> PlayerStartupRecovery(
+                            message = playerState.error ?: "Saved playback queues could not be read.",
+                            actionLabel = "Archive corrupt file & reset queues",
+                            onAction = playerRepository::resetCorruptStore,
+                        )
+                        (!playerState.ready || !playerState.connected) && playerState.error != null -> PlayerStartupRecovery(
+                            message = playerState.error,
+                            actionLabel = "Retry connection",
+                            onAction = playerRepository::requestReconnect,
+                        )
+                        !playerState.ready || !playerState.connected -> Loading("Connecting player…")
+                        section == BrowserSection.NOW_PLAYING -> NowPlayingScreen(playerState, playerRepository) { editorTrackIds = listOf(it.stableId) }
+                        else -> QueuesScreen(playerState, playerRepository, { editorTrackIds = listOf(it.stableId) }, actions.createPlaylist,
+                            queueQuery, projection.queueRows, projection.loading, selectedSet, { id -> selectedIds = if (id in selectedSet) selectedIds - id else selectedIds + id },
+                            { id -> if (id !in selectedSet) selectedIds = selectedIds + id })
+                    }
                 }
                 state.permissionRequired -> PermissionRequired(actions.requestAudioPermission)
                 state.loadingLibrary && state.allTracks.isEmpty() -> Loading("Scanning music…")
@@ -994,16 +1012,25 @@ private fun FastScrollbar(
 
     val verticalPaddingPx = with(density) { 4.dp.toPx() }
     val trackHeightPx = (containerHeightPx - verticalPaddingPx * 2f).coerceAtLeast(0f)
-    val visibleCount = listState.layoutInfo.visibleItemsInfo.size
-    val isScrollable = listState.canScrollBackward || listState.canScrollForward
-    val passiveFraction = when {
-        !listState.canScrollBackward -> 0f
-        !listState.canScrollForward -> 1f
-        else -> {
-            val maximumFirstItem = (itemCount - visibleCount).coerceAtLeast(1)
-            (listState.firstVisibleItemIndex.toFloat() / maximumFirstItem).coerceIn(0f, 1f)
+    val scrollMetrics by remember(listState, itemCount) {
+        derivedStateOf {
+            val visibleCount = listState.layoutInfo.visibleItemsInfo.size
+            val canBack = listState.canScrollBackward
+            val canFwd = listState.canScrollForward
+            val fraction = when {
+                !canBack -> 0f
+                !canFwd -> 1f
+                else -> {
+                    val maximumFirstItem = (itemCount - visibleCount).coerceAtLeast(1)
+                    (listState.firstVisibleItemIndex.toFloat() / maximumFirstItem).coerceIn(0f, 1f)
+                }
+            }
+            Triple(visibleCount, canBack || canFwd, fraction)
         }
     }
+    val visibleCount = scrollMetrics.first
+    val isScrollable = scrollMetrics.second
+    val passiveFraction = scrollMetrics.third
     val visibleFraction = if (itemCount > 0) visibleCount.toFloat() / itemCount else 1f
     val minimumThumbHeightPx = with(density) { 36.dp.toPx() }
     val thumbHeightPx = if (trackHeightPx == 0f) {
@@ -1195,7 +1222,7 @@ private fun SongRow(
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AlbumArtwork(track, selected)
+        AlbumArtwork(track, selected, Modifier.size(44.dp))
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1213,12 +1240,20 @@ private fun SongRow(
 }
 
 @Composable
-internal fun AlbumArtwork(track: LibraryTrack, selected: Boolean, modifier: Modifier = Modifier.size(44.dp)) {
+internal fun AlbumArtwork(track: LibraryTrack, selected: Boolean, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var requestedSize by remember(track.stableId) { mutableStateOf<Size?>(null) }
-    var bitmap by remember(track.stableId) { mutableStateOf<Bitmap?>(null) }
+    // Do NOT key requestedSize on track.stableId: when the track changes inside a fixed-size Box
+    // (such as Now Playing), onSizeChanged does not re-fire if pixel dimensions stay identical.
+    var requestedSize by remember { mutableStateOf<Size?>(null) }
+    var bitmap by remember(track.stableId) { mutableStateOf(ArtworkLoader.peek(track, requestedSize)) }
+    val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
     LaunchedEffect(track.stableId, requestedSize) {
         val size = requestedSize ?: return@LaunchedEffect
+        val cached = ArtworkLoader.peek(track, size)
+        if (cached != null) {
+            if (bitmap !== cached) bitmap = cached
+            return@LaunchedEffect
+        }
         val loaded = withContext(Dispatchers.IO) { ArtworkLoader.load(context, track, size) }
         if (loaded != null) bitmap = loaded
     }
@@ -1232,9 +1267,9 @@ internal fun AlbumArtwork(track: LibraryTrack, selected: Boolean, modifier: Modi
             .clip(RoundedCornerShape(6.dp)),
         contentAlignment = Alignment.Center,
     ) {
-        if (bitmap != null) {
+        if (imageBitmap != null) {
             Image(
-                bitmap = checkNotNull(bitmap).asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Album artwork for ${track.album}",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -1300,7 +1335,7 @@ private fun GroupList(
                                 Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                                 Text(songs.size.toString() + " songs", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else Row(Modifier.fillMaxWidth().height(58.dp).combinedClickable(onClick = { onOpen(BrowserDetail(kind, name)) }, onLongClick = {}), verticalAlignment = Alignment.CenterVertically) {
-                                AlbumArtwork(songs.first(), false)
+                                AlbumArtwork(songs.first(), false, Modifier.size(44.dp))
                                 Column(Modifier.padding(start = 10.dp)) { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(songs.size.toString() + " songs", style = MaterialTheme.typography.bodySmall) }
                             }
                         }
@@ -1325,7 +1360,7 @@ private fun GroupList(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.width(10.dp))
-                if (kind == DetailKind.ALBUM) AlbumArtwork(songs.first(), false)
+                if (kind == DetailKind.ALBUM) AlbumArtwork(songs.first(), false, Modifier.size(44.dp))
                 else CategoryArtwork(kind)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
@@ -1618,6 +1653,14 @@ private fun SettingsSheet(
                     OutlinedButton(onClick = actions.refreshPlaylists, modifier = Modifier.fillMaxWidth()) {
                         Text("Rescan playlists")
                     }
+                    if (state.blockingOperations.isNotEmpty()) {
+                        Spacer(Modifier.height(18.dp))
+                        PlaylistRecoverySection(state, actions)
+                    }
+                    if (state.recentOperations.isNotEmpty()) {
+                        Spacer(Modifier.height(18.dp))
+                        PlaylistHistoryUndoSection(state, actions)
+                    }
                     Spacer(Modifier.height(18.dp))
                     HeadsetSettingsContent()
                     AudioRecoveryControl()
@@ -1637,9 +1680,10 @@ private fun MembershipEditor(
     onBack: () -> Unit,
 ) {
     val writing = submitted && state.mutation is BrowserMutationState.Working
-    var tab by rememberSaveable { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var selectedUris by rememberSaveable { mutableStateOf(listOf<String>()) }
+    val selectedUriSet = remember(selectedUris) { selectedUris.toHashSet() }
     var showCreate by rememberSaveable { mutableStateOf(false) }
     val trackIds = remember(tracks) { tracks.mapTo(linkedSetOf(), LibraryTrack::stableId) }
     val allMemberships = remember(state.playlistScan.playlists, trackIds) {
@@ -1673,7 +1717,7 @@ private fun MembershipEditor(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-            TabRow(selectedTabIndex = tab) {
+            PrimaryTabRow(selectedTabIndex = tab) {
                 Tab(selected = tab == 0, enabled = !submitted, onClick = { tab = 0 }, text = { Text("Add") })
                 Tab(selected = tab == 1, enabled = !submitted, onClick = { tab = 1 }, text = { Text("Remove") })
             }
@@ -1688,10 +1732,11 @@ private fun MembershipEditor(
             LazyColumn(Modifier.weight(1f)) {
                 items(memberships, key = { it.snapshot.document.uri.toString() }) { membership ->
                     val key = membership.snapshot.document.uri.toString()
+                    val isChecked = key in selectedUriSet
                     Row(
                         Modifier.fillMaxWidth().height(48.dp).combinedClickable(enabled = !submitted,
                             onClick = {
-                                selectedUris = if (key in selectedUris) selectedUris - key else selectedUris + key
+                                selectedUris = if (isChecked) selectedUris - key else selectedUris + key
                             },
                             onLongClick = {},
                         ),
@@ -1699,7 +1744,7 @@ private fun MembershipEditor(
                     ) {
                         Checkbox(
                             enabled = !submitted,
-                            checked = key in selectedUris,
+                            checked = isChecked,
                             onCheckedChange = {
                                 selectedUris = if (it) (selectedUris + key).distinct() else selectedUris - key
                             },
@@ -1769,125 +1814,131 @@ private fun MembershipEditor(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LegacyRulesSheet(
+private fun PlaylistRecoverySection(
     state: LibraryBrowserState,
     actions: LibraryBrowserActions,
-    onDismiss: () -> Unit,
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
-    var matchName by rememberSaveable { mutableStateOf(RecipeMatch.ALL.name) }
-    var matchMenu by rememberSaveable { mutableStateOf(false) }
-    var rules by rememberSaveable { mutableStateOf(listOf<Pair<String, Boolean>>()) }
-    val snapshots = state.playlistScan.playlists
-    val match = RecipeMatch.valueOf(matchName)
-    val domainRules = rules.map { PlaylistRule(it.first, it.second) }
-    val membership = snapshots.associate { it.document.uri.toString() to it.resolvedTrackIds }
-    val previewIds = if (domainRules.isEmpty()) emptySet() else state.tracks.filter { track ->
-        val matches = domainRules.map { rule ->
-            val present = track.stableId in membership[rule.playlistIdentity].orEmpty()
-            if (rule.mustBePresent) present else !present
+    var confirmRestoreId by remember { mutableStateOf<String?>(null) }
+    Text(
+        "Playlist recovery required",
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.error,
+    )
+    Text(
+        "New playlist writes are blocked until interrupted operations are resolved.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    OutlinedButton(
+        onClick = actions.retryRecovery,
+        enabled = !state.busy,
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+    ) {
+        Text("Retry safe recovery")
+    }
+    state.blockingOperations.forEach { op ->
+        val targetNames = op.targets.joinToString(", ") { it.displayName }
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            shape = RoundedCornerShape(10.dp),
+            tonalElevation = 2.dp,
+        ) {
+            Column(Modifier.padding(10.dp)) {
+                Text(
+                    "Operation ${op.operationId.take(8)} (${op.state.name})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (targetNames.isNotBlank()) {
+                    Text(targetNames, style = MaterialTheme.typography.bodySmall)
+                }
+                op.errorCode?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                TextButton(
+                    onClick = { confirmRestoreId = op.operationId },
+                    enabled = !state.busy,
+                ) {
+                    Text("Restore saved backup")
+                }
+            }
         }
-        if (match == RecipeMatch.ALL) matches.all { it } else matches.any { it }
-    }.mapTo(linkedSetOf(), LibraryTrack::stableId)
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-            Text("Create from rules", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            if (state.recipes.isNotEmpty()) {
-                Text("Saved recipes", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 10.dp))
-                state.recipes.forEach { recipe ->
-                    TextButton(onClick = { actions.rerunRecipe(recipe) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Rerun ${recipe.playlistName}")
-                    }
-                }
-                HorizontalDivider()
-            }
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Playlist name") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-            )
-            Box {
-                OutlinedButton(onClick = { matchMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Match ${if (match == RecipeMatch.ALL) "all" else "any"} rules")
-                }
-                DropdownMenu(expanded = matchMenu, onDismissRequest = { matchMenu = false }) {
-                    RecipeMatch.entries.forEach { option ->
-                        DropdownMenuItem(text = { Text(if (option == RecipeMatch.ALL) "All" else "Any") }, onClick = {
-                            matchName = option.name; matchMenu = false
-                        })
-                    }
-                }
-            }
-            rules.forEachIndexed { index, rule ->
-                RuleRow(
-                    rule = rule,
-                    playlists = snapshots,
-                    onChange = { changed -> rules = rules.toMutableList().also { it[index] = changed } },
-                    onRemove = { rules = rules.toMutableList().also { it.removeAt(index) } },
+    }
+    confirmRestoreId?.let { opId ->
+        AlertDialog(
+            onDismissRequest = { confirmRestoreId = null },
+            title = { Text("Restore saved playlist backup?") },
+            text = {
+                Text("This overwrites the affected playlist file(s) with the exact backup taken before operation ${opId.take(8)}. Any external edits made after the crash will be replaced.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestoreId = null
+                    actions.forceRestoreBlockedOperation(opId)
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestoreId = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PlaylistHistoryUndoSection(
+    state: LibraryBrowserState,
+    actions: LibraryBrowserActions,
+) {
+    Text("Recent playlist edits", style = MaterialTheme.typography.titleMedium)
+    state.recentOperations.take(5).forEach { op ->
+        val summary = op.targets.joinToString(", ") { it.displayName }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "${op.action} · ${op.targets.size} playlist${if (op.targets.size == 1) "" else "s"}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            OutlinedButton(
-                onClick = {
-                    snapshots.firstOrNull()?.let { rules = rules + (it.document.uri.toString() to true) }
-                },
-                enabled = snapshots.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("＋ Add rule") }
-            Text("${previewIds.size} songs match", modifier = Modifier.padding(vertical = 10.dp))
-            Button(
-                onClick = {
-                    actions.createRulePlaylist(name, match, domainRules)
-                    onDismiss()
-                },
-                enabled = name.isNotBlank() && rules.isNotEmpty() && !state.busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Create playlist") }
+            TextButton(
+                onClick = { actions.undoOperation(op.operationId) },
+                enabled = !state.busy && state.blockingOperations.isEmpty(),
+            ) {
+                Text("Undo")
+            }
         }
     }
 }
 
 @Composable
-private fun RuleRow(
-    rule: Pair<String, Boolean>,
-    playlists: List<PlaylistSnapshot>,
-    onChange: (Pair<String, Boolean>) -> Unit,
-    onRemove: () -> Unit,
+private fun PlayerStartupRecovery(
+    message: String,
+    actionLabel: String,
+    onAction: () -> Unit,
 ) {
-    var membershipMenu by rememberSaveable { mutableStateOf(false) }
-    var playlistMenu by rememberSaveable { mutableStateOf(false) }
-    val name = playlists.firstOrNull { it.document.uri.toString() == rule.first }
-        ?.document?.displayName ?: "Missing playlist"
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box {
-            TextButton(onClick = { membershipMenu = true }) {
-                Text(if (rule.second) "is in" else "is not in")
-            }
-            DropdownMenu(expanded = membershipMenu, onDismissRequest = { membershipMenu = false }) {
-                DropdownMenuItem(text = { Text("is in") }, onClick = {
-                    onChange(rule.first to true); membershipMenu = false
-                })
-                DropdownMenuItem(text = { Text("is not in") }, onClick = {
-                    onChange(rule.first to false); membershipMenu = false
-                })
-            }
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("Playback unavailable", style = MaterialTheme.typography.titleLarge)
+        Text(message, modifier = Modifier.padding(top = 8.dp))
+        Button(onClick = onAction, modifier = Modifier.padding(top = 16.dp)) {
+            Text(actionLabel)
         }
-        Box(Modifier.weight(1f)) {
-            TextButton(onClick = { playlistMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            DropdownMenu(expanded = playlistMenu, onDismissRequest = { playlistMenu = false }) {
-                playlists.forEach { snapshot ->
-                    DropdownMenuItem(text = { Text(snapshot.document.displayName) }, onClick = {
-                        onChange(snapshot.document.uri.toString() to rule.second); playlistMenu = false
-                    })
-                }
-            }
-        }
-        TextButton(onClick = onRemove) { Text("×") }
     }
 }
 
@@ -2001,9 +2052,43 @@ private object ArtworkLoader {
         override fun sizeOf(key: String, value: CachedArtwork) = value.bitmap.allocationByteCount
     }
     private val failed = LruCache<String, Long>(256)
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+    private val trimRegistered = AtomicBoolean(false)
 
-    fun load(context: Context, track: LibraryTrack, requestedSize: Size): Bitmap? {
-        val cacheKey = track.albumId?.let { "${track.identity.volumeName}:album:$it" } ?: track.stableId
+    private fun keyFor(track: LibraryTrack): String =
+        track.albumId?.let { "${track.identity.volumeName}:album:$it" } ?: track.stableId
+
+    fun peek(track: LibraryTrack, requestedSize: Size?): Bitmap? {
+        val cached = cache.get(keyFor(track)) ?: return null
+        if (requestedSize == null) return cached.bitmap
+        val w = requestedSize.width.coerceAtLeast(1)
+        val h = requestedSize.height.coerceAtLeast(1)
+        return if (cached.requestedWidth >= w && cached.requestedHeight >= h) cached.bitmap else null
+    }
+
+    private fun ensureMemoryTrimRegistered(context: Context) {
+        if (!trimRegistered.compareAndSet(false, true)) return
+        context.applicationContext.registerComponentCallbacks(
+            object : ComponentCallbacks2 {
+                override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                @Deprecated("Deprecated in Java")
+                @Suppress("OVERRIDE_DEPRECATION")
+                override fun onLowMemory() {
+                    cache.evictAll()
+                    failed.evictAll()
+                }
+                override fun onTrimMemory(level: Int) {
+                    if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                        cache.evictAll()
+                    }
+                }
+            },
+        )
+    }
+
+    suspend fun load(context: Context, track: LibraryTrack, requestedSize: Size): Bitmap? {
+        ensureMemoryTrimRegistered(context)
+        val cacheKey = keyFor(track)
         val requestedWidth = requestedSize.width.coerceAtLeast(1)
         val requestedHeight = requestedSize.height.coerceAtLeast(1)
         cache.get(cacheKey)?.let { cached ->
@@ -2012,45 +2097,55 @@ private object ArtworkLoader {
             }
         }
         failed.get(cacheKey)?.let { if (android.os.SystemClock.elapsedRealtime() - it < 60000) return null }
-        val bitmap = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                context.contentResolver.loadThumbnail(
-                    track.contentUri,
-                    Size(requestedWidth, requestedHeight),
-                    null,
-                )
-            } else {
-                MediaMetadataRetriever().run {
-                    try {
-                        setDataSource(context, track.contentUri)
-                        embeddedPicture?.let { bytes ->
-                            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                            val sample = artworkSampleSize(
-                                bounds.outWidth,
-                                bounds.outHeight,
-                                requestedWidth,
-                                requestedHeight,
-                            )
-                            android.graphics.BitmapFactory.decodeByteArray(
-                                bytes,
-                                0,
-                                bytes.size,
-                                android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
-                            )
+        val requestKey = "$cacheKey@${requestedWidth}x$requestedHeight"
+        val created = CompletableDeferred<Bitmap?>()
+        val existing = inFlight.putIfAbsent(requestKey, created)
+        if (existing != null) return existing.await()
+        return try {
+            val bitmap = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(
+                        track.contentUri,
+                        Size(requestedWidth, requestedHeight),
+                        null,
+                    )
+                } else {
+                    MediaMetadataRetriever().run {
+                        try {
+                            setDataSource(context, track.contentUri)
+                            embeddedPicture?.let { bytes ->
+                                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                                val sample = artworkSampleSize(
+                                    bounds.outWidth,
+                                    bounds.outHeight,
+                                    requestedWidth,
+                                    requestedHeight,
+                                )
+                                android.graphics.BitmapFactory.decodeByteArray(
+                                    bytes,
+                                    0,
+                                    bytes.size,
+                                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+                                )
+                            }
+                        } finally {
+                            release()
                         }
-                    } finally {
-                        release()
                     }
                 }
+            }.getOrNull()
+            if (bitmap != null) {
+                cache.put(cacheKey, CachedArtwork(bitmap, requestedWidth, requestedHeight))
+            } else {
+                failed.put(cacheKey, android.os.SystemClock.elapsedRealtime())
             }
-        }.getOrNull()
-        if (bitmap != null) {
-            cache.put(cacheKey, CachedArtwork(bitmap, requestedWidth, requestedHeight))
-        } else {
-            failed.put(cacheKey, android.os.SystemClock.elapsedRealtime())
+            created.complete(bitmap)
+            bitmap
+        } finally {
+            inFlight.remove(requestKey, created)
+            if (!created.isCompleted) created.complete(null)
         }
-        return bitmap
     }
 }
 

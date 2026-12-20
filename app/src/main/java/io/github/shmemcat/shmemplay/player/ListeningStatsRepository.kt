@@ -67,7 +67,6 @@ class ListeningStatsRepository internal constructor(
     }
 
     override suspend fun recordSkip(track: QueueTrack, nowEpochMs: Long) {
-        ensureSkipCounterSince(nowEpochMs)
         dao.recordSkip(
             trackKey = ListeningTrackKey.fromQueueTrack(track),
             title = track.title,
@@ -75,6 +74,7 @@ class ListeningStatsRepository internal constructor(
             album = track.album,
             skippedAtEpochMs = nowEpochMs,
         )
+        ensureSkipCounterSince(nowEpochMs)
     }
 
     fun observeMostSkipped(): Flow<List<TrackSkipStatEntity>> = dao.observeMostSkipped()

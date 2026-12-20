@@ -1,10 +1,11 @@
 package io.github.shmemcat.shmemplay.playlists
 
-import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.core.content.edit
+import androidx.core.net.toUri
 
 class PlaylistTreeSettings(context: Context) {
     private val resolver = context.contentResolver
@@ -15,7 +16,7 @@ class PlaylistTreeSettings(context: Context) {
             (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         return try {
             resolver.takePersistableUriPermission(treeUri, persistableFlags)
-            preferences.edit().putString(KEY_TREE_URI, treeUri.toString()).apply()
+            preferences.edit { putString(KEY_TREE_URI, treeUri.toString()) }
             revalidate()
         } catch (failure: Exception) {
             PlaylistTreeGrantState.Invalid(treeUri, failure.javaClass.simpleName)
@@ -25,7 +26,7 @@ class PlaylistTreeSettings(context: Context) {
     fun revalidate(): PlaylistTreeGrantState {
         val value = preferences.getString(KEY_TREE_URI, null)
             ?: return PlaylistTreeGrantState.NotConfigured
-        val uri = runCatching { Uri.parse(value) }.getOrNull()
+        val uri = runCatching { value.toUri() }.getOrNull()
             ?: return PlaylistTreeGrantState.NotConfigured
         val permission = resolver.persistedUriPermissions.firstOrNull { it.uri == uri }
             ?: return PlaylistTreeGrantState.Invalid(uri, "persisted-grant-missing")
@@ -53,8 +54,8 @@ class PlaylistTreeSettings(context: Context) {
     }
 
     fun clear() {
-        val uri = preferences.getString(KEY_TREE_URI, null)?.let(Uri::parse)
-        preferences.edit().remove(KEY_TREE_URI).apply()
+        val uri = preferences.getString(KEY_TREE_URI, null)?.toUri()
+        preferences.edit { remove(KEY_TREE_URI) }
         if (uri != null) {
             runCatching {
                 resolver.releasePersistableUriPermission(

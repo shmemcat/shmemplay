@@ -23,13 +23,14 @@ class SafPlaylistTreeService(context: Context) {
             val modifiedColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
             buildList {
                 while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameColumn)
+                    val name = cursor.getString(nameColumn) ?: continue
                     if (!name.isPlaylistName()) continue
+                    val docId = cursor.getString(idColumn) ?: continue
                     add(
                         PlaylistDocument(
                             uri = DocumentsContract.buildDocumentUriUsingTree(
                                 treeUri,
-                                cursor.getString(idColumn),
+                                docId,
                             ),
                             displayName = name,
                             mimeType = cursor.getString(mimeColumn),
@@ -64,8 +65,17 @@ class SafPlaylistTreeService(context: Context) {
                     output.write(bytes)
                     output.flush()
                 } ?: error("playlist-output-unavailable")
-                val reread = resolver.openInputStream(created)?.use { it.readBytes() }
-                    ?: error("playlist-input-unavailable")
+                val reread = resolver.openInputStream(created)?.use { input ->
+                    val output = java.io.ByteArrayOutputStream(16 * 1024)
+                    val buffer = ByteArray(8 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        check(output.size() + count <= MAX_PLAYLIST_BYTES) { "playlist-too-large" }
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                } ?: error("playlist-input-unavailable")
                 check(reread.contentEquals(bytes)) { "playlist-create-verification-failed" }
                 val verified = readDocument(created)
                 check(verified.displayName == fileName) { "provider-renamed-created-playlist" }
@@ -81,6 +91,11 @@ class SafPlaylistTreeService(context: Context) {
         document: PlaylistDocument,
         requestedName: String,
     ): Result<PlaylistDocument> = runCatching {
+        val expectedUri = DocumentsContract.buildDocumentUriUsingTree(
+            treeUri,
+            DocumentsContract.getDocumentId(document.uri),
+        )
+        check(expectedUri == document.uri) { "document-not-below-bound-tree" }
         val fileName = PlaylistNames.fileName(requestedName)
         check(discoverDirectChildren(treeUri).getOrThrow().none {
             it.uri != document.uri && it.displayName.equals(fileName, ignoreCase = true)
@@ -134,7 +149,7 @@ class SafPlaylistTreeService(context: Context) {
                     null,
                     null,
                     null,
-                )?.use { check(it.moveToFirst()) }
+                )?.use { check(it.moveToFirst()) } ?: error("Provider returned no cursor")
                 supported(Capability.READ)
             } catch (failure: Exception) {
                 unsupported(Capability.READ, failure)
@@ -206,8 +221,9 @@ class SafPlaylistTreeService(context: Context) {
         results: MutableMap<Capability, CapabilityResult>,
     ) {
         try {
-            resolver.openOutputStream(uri, "wt")?.use {
+            resolver.openOutputStream(uri, "rwt")?.use {
                 it.write(value.toByteArray(Charsets.UTF_8))
+                it.flush()
             } ?: error("Provider returned no output stream")
             results[capability] = CapabilityResult(capability, CapabilityStatus.SUPPORTED)
         } catch (failure: Exception) {
@@ -273,6 +289,7 @@ class SafPlaylistTreeService(context: Context) {
         endsWith(".m3u", ignoreCase = true) || endsWith(".m3u8", ignoreCase = true)
 
     private companion object {
+        const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
         val PROJECTION = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,

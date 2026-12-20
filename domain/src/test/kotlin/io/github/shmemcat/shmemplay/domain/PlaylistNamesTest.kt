@@ -10,8 +10,22 @@ class PlaylistNamesTest {
         assertEquals("Road trip.m3u8", PlaylistNames.fileName("Road trip.m3u8"))
     }
 
-    @Test fun `rejects separators and reserved names`() {
-        assertThrows(IllegalArgumentException::class.java) { PlaylistNames.fileName("a/b") }
-        assertThrows(IllegalArgumentException::class.java) { PlaylistNames.fileName("CON") }
+    @Test fun `rejects separators reserved names control chars and dot stems`() {
+        for (bad in listOf(
+            "a/b",
+            "CON",
+            "CON.extra.m3u",
+            "nul.txt.m3u8",
+            "..m3u",
+            "...m3u",
+            "Mix .m3u",
+            "Mix..m3u",
+            "Bad\tName",
+            "Bad\u0000Name",
+        )) {
+            assertThrows("Expected rejection for '$bad'", IllegalArgumentException::class.java) {
+                PlaylistNames.fileName(bad)
+            }
+        }
     }
 }

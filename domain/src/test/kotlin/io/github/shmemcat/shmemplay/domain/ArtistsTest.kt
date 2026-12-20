@@ -31,6 +31,8 @@ class ArtistsTest {
         assertEquals(listOf("AC/DC", "Guest", "Tyler, the Creator"), Artists.credits(listOf("AC/DC / Guest / Tyler, the Creator")))
         assertEquals(listOf("Main", "Guest", "Other"), Artists.credits(listOf("Main / Guest feat. Other")))
         assertEquals(listOf("Main", "Guest", "Other"), Artists.credits(listOf("Main;Guest ft. Other")))
+        assertEquals(listOf("Main", "Guest", "Other"), Artists.credits(listOf("Main (feat. Guest) / Other")))
+        assertEquals(listOf("Main", "Guest", "Other"), Artists.credits(listOf("Main [ft. Guest] / Other")))
     }
 
     @Test fun embeddedRepeatedArtistFramesAndNullListsPreserveCommasAndGenres() {

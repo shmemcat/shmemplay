@@ -79,6 +79,13 @@ class GenresTest {
         }
     }
 
+    @Test fun zeroLengthAndVendorId3FramesAreSkippedWithoutDiscardingTags() {
+        val emptyFrame = "TXXX".toByteArray() + int(0) + byteArrayOf(0, 0)
+        val vendorFrame = "iTun".toByteArray() + int(4) + byteArrayOf(0, 0) + "data".toByteArray()
+        val body = emptyFrame + vendorFrame + frame(3, "Rock; Dream pop")
+        assertEquals(listOf("Rock", "Dream pop"), AudioGenreTags.read(tag(3, body).inputStream()))
+    }
+
     @Test fun boundedAndMalformedTagsFailBeforeReadingUnboundedPayloads() {
         assertTrue(AudioGenreTags.read("other format".byteInputStream()).isEmpty())
         for (bytes in listOf("ID3".toByteArray(), tag(4, byteArrayOf(84, 67, 79, 78, 127, 127, 127, 127, 0, 0)),

@@ -10,6 +10,8 @@ import io.github.shmemcat.shmemplay.storage.PlaylistDocumentStorage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -233,11 +235,278 @@ class MultiTargetOperationCoordinatorTest {
             // Undo must succeed, proving backup pointers were preserved through direct SQL updates.
             val undo = roomCoordinator.undo(changed.operationId)
             assertTrue(undo is OperationOutcome.Changed)
+            assertEquals(2, (undo as OperationOutcome.Changed).occurrencesChanged)
             assertArrayEquals("/storage/emulated/0/Music/one.mp3\n".toByteArray(), first.bytes)
             assertArrayEquals(byteArrayOf(), second.bytes)
+            assertEquals(JournalState.UNDONE, roomJournal.get(changed.operationId)?.state)
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `three target failure on second restores only touched targets and never writes untouched third`() = runBlocking {
+        val first = storage("first", "/storage/emulated/0/Music/one.mp3\n")
+        val second = storage("second", "/storage/emulated/0/Music/two.mp3\n")
+        val third = storage("third", "/storage/emulated/0/Music/three.mp3\n")
+        var writes = 0
+        second.failWrite = {
+            writes++
+            if (writes == 1) error("second-write-failed")
+        }
+        val coordinator = coordinator()
+        val result = coordinator.apply(
+            coordinator.preview(BatchAction.ADD_ONE, "Music/song.mp3", listOf(first, second, third)),
+            "track",
+            "MANUAL",
+        )
+
+        assertTrue(result is OperationOutcome.FailedSafe)
+        assertTrue("Untouched third target must never be written or restored", third.writeLog.isEmpty() && third.restoreLog.isEmpty())
+        assertEquals(
+            listOf(
+                "write-${first.handle.documentIdentity}",
+                "failed-${second.handle.documentIdentity}",
+                "restore-${second.handle.documentIdentity}",
+                "restore-${first.handle.documentIdentity}",
+            ),
+            writeEvents,
+        )
+    }
+
+    @Test
+    fun `recover marks pre-write PENDING interruption FAILED_SAFE without overwriting external edits`() = runBlocking {
+        val first = storage("first", "/storage/emulated/0/Music/one.mp3\n")
+        val second = storage("second", "/storage/emulated/0/Music/two.mp3\n")
+        val externalBytes = "/storage/emulated/0/Music/edited-in-gonemad.mp3\n".toByteArray()
+        val origSha1 = ExactByteBackupRepository.sha256(first.bytes)
+        val origSha2 = ExactByteBackupRepository.sha256(second.bytes)
+        journal.create(
+            MultiTargetJournalOperation(
+                operationId = "crashed-before-write",
+                action = "ADD_ONE",
+                state = JournalState.PENDING,
+                createdAtEpochMs = 1L,
+                updatedAtEpochMs = 1L,
+                trackIdentityRedacted = "track",
+                approvalSource = "LIBRARY_BROWSER",
+                targets = listOf(
+                    MultiTargetJournalTarget(
+                        targetOrder = 0,
+                        documentIdentity = first.handle.documentIdentity,
+                        displayName = first.handle.displayName,
+                        state = JournalState.BACKED_UP,
+                        originalByteSha256 = origSha1,
+                        originalSemanticSha256 = origSha1,
+                        expectedByteSha256 = "expected1",
+                        expectedSemanticSha256 = "expected1",
+                        backupName = "crashed-before-write.target-0.original",
+                        backupSha256 = origSha1,
+                        generatedPath = "/storage/emulated/0/Music/song.mp3",
+                        originalOccurrenceIndexes = emptyList(),
+                        originalOccurrenceCount = 0,
+                        expectedOccurrenceCount = 1,
+                    ),
+                    MultiTargetJournalTarget(
+                        targetOrder = 1,
+                        documentIdentity = second.handle.documentIdentity,
+                        displayName = second.handle.displayName,
+                        state = JournalState.PENDING,
+                        originalByteSha256 = origSha2,
+                        originalSemanticSha256 = origSha2,
+                        expectedByteSha256 = "expected2",
+                        expectedSemanticSha256 = "expected2",
+                        backupName = null,
+                        backupSha256 = null,
+                        generatedPath = "/storage/emulated/0/Music/song.mp3",
+                        originalOccurrenceIndexes = emptyList(),
+                        originalOccurrenceCount = 0,
+                        expectedOccurrenceCount = 1,
+                    ),
+                ),
+            ),
+        )
+        second.bytes = externalBytes.copyOf()
+
+        val outcomes = coordinator().recover()
+
+        assertEquals(JournalState.FAILED_SAFE, outcomes.single().state)
+        assertArrayEquals(externalBytes, second.bytes)
+        assertTrue(first.restoreLog.isEmpty() && second.restoreLog.isEmpty())
+        assertFalse(coordinator().hasBlockingOperation())
+    }
+
+    @Test
+    fun `recover refuses to overwrite UNKNOWN bytes and user forceRestoreBackup clears lock`() = runBlocking {
+        val originalBytes = "/storage/emulated/0/Music/one.mp3\n".toByteArray()
+        val first = storage("first", originalBytes.decodeToString())
+        val backupRepo = ExactByteBackupRepository(context)
+        val published = backupRepo.publish("torn-op", 0, originalBytes)
+        val tornBytes = "/storage/emulated/0/Music/truncated".toByteArray()
+        first.bytes = tornBytes.copyOf()
+        journal.create(
+            MultiTargetJournalOperation(
+                operationId = "torn-op",
+                action = "ADD_ONE",
+                state = JournalState.WRITE_INTENT,
+                createdAtEpochMs = 1L,
+                updatedAtEpochMs = 1L,
+                trackIdentityRedacted = "track",
+                approvalSource = "LIBRARY_BROWSER",
+                targets = listOf(
+                    MultiTargetJournalTarget(
+                        targetOrder = 0,
+                        documentIdentity = first.handle.documentIdentity,
+                        displayName = first.handle.displayName,
+                        state = JournalState.WRITE_INTENT,
+                        originalByteSha256 = published.sha256,
+                        originalSemanticSha256 = published.sha256,
+                        expectedByteSha256 = "expected",
+                        expectedSemanticSha256 = "expected",
+                        backupName = published.name,
+                        backupSha256 = published.sha256,
+                        generatedPath = "/storage/emulated/0/Music/song.mp3",
+                        originalOccurrenceIndexes = emptyList(),
+                        originalOccurrenceCount = 0,
+                        expectedOccurrenceCount = 1,
+                    ),
+                ),
+            ),
+        )
+
+        val coordinator = coordinator()
+        val recovery = coordinator.recover().single()
+        assertEquals(JournalState.RECOVERY_REQUIRED, recovery.state)
+        assertEquals(listOf(RecoveryClassification.UNKNOWN), recovery.classifications)
+        // Automatic recovery must NOT silently overwrite unknown bytes.
+        assertArrayEquals(tornBytes, first.bytes)
+        assertTrue(coordinator.hasBlockingOperation())
+
+        // Explicit user-confirmed restore recovers exact original bytes and unblocks writes.
+        val restored = coordinator.forceRestoreBackup("torn-op")
+        assertTrue(restored is OperationOutcome.Changed)
+        assertArrayEquals(originalBytes, first.bytes)
+        assertEquals(JournalState.ROLLED_BACK, journal.get("torn-op")?.state)
+        assertFalse(coordinator.hasBlockingOperation())
+    }
+
+    @Test
+    fun `recover updates target states on allOriginal and marks parent UNDONE on UNDO allExpected`() = runBlocking {
+        val originalBytes = "/storage/emulated/0/Music/one.mp3\n".toByteArray()
+        val addedBytes = "/storage/emulated/0/Music/one.mp3\n/storage/emulated/0/Music/song.mp3\n".toByteArray()
+        val target = storage("first", originalBytes.decodeToString())
+        val origSha = ExactByteBackupRepository.sha256(originalBytes)
+        val addedSha = ExactByteBackupRepository.sha256(addedBytes)
+        val origSem = io.github.shmemcat.shmemplay.domain.SemanticChecksumV1.ofNormalizedPaths(listOf("Music/one.mp3"))
+        val addedSem = io.github.shmemcat.shmemplay.domain.SemanticChecksumV1.ofNormalizedPaths(listOf("Music/one.mp3", "Music/song.mp3"))
+
+        journal.create(
+            MultiTargetJournalOperation(
+                operationId = "orig-op",
+                action = "ADD_ONE",
+                state = JournalState.SUCCEEDED,
+                createdAtEpochMs = 1L,
+                updatedAtEpochMs = 1L,
+                trackIdentityRedacted = "track",
+                approvalSource = "LIBRARY_BROWSER",
+                targets = listOf(
+                    MultiTargetJournalTarget(
+                        targetOrder = 0,
+                        documentIdentity = target.handle.documentIdentity,
+                        displayName = target.handle.displayName,
+                        state = JournalState.SUCCEEDED,
+                        originalByteSha256 = origSha,
+                        originalSemanticSha256 = origSem,
+                        expectedByteSha256 = addedSha,
+                        expectedSemanticSha256 = addedSem,
+                        backupName = null,
+                        backupSha256 = null,
+                        generatedPath = "/storage/emulated/0/Music/song.mp3",
+                        originalOccurrenceIndexes = emptyList(),
+                        originalOccurrenceCount = 0,
+                        expectedOccurrenceCount = 1,
+                    ),
+                ),
+            ),
+        )
+        journal.create(
+            MultiTargetJournalOperation(
+                operationId = "undo-op",
+                action = "UNDO",
+                state = JournalState.WRITTEN,
+                createdAtEpochMs = 2L,
+                updatedAtEpochMs = 2L,
+                trackIdentityRedacted = "track",
+                approvalSource = "LIBRARY_BROWSER",
+                undoOfOperationId = "orig-op",
+                targets = listOf(
+                    MultiTargetJournalTarget(
+                        targetOrder = 0,
+                        documentIdentity = target.handle.documentIdentity,
+                        displayName = target.handle.displayName,
+                        state = JournalState.WRITTEN,
+                        originalByteSha256 = addedSha,
+                        originalSemanticSha256 = addedSem,
+                        expectedByteSha256 = origSha,
+                        expectedSemanticSha256 = origSem,
+                        backupName = null,
+                        backupSha256 = null,
+                        generatedPath = "/storage/emulated/0/Music/song.mp3",
+                        originalOccurrenceIndexes = listOf(1),
+                        originalOccurrenceCount = 1,
+                        expectedOccurrenceCount = 0,
+                    ),
+                ),
+            ),
+        )
+
+        val outcomes = coordinator().recover()
+        assertEquals(JournalState.SUCCEEDED, outcomes.single().state)
+        assertEquals(JournalState.UNDONE, journal.get("orig-op")?.state)
+        assertEquals(JournalState.SUCCEEDED, journal.get("undo-op")?.targets?.single()?.state)
+    }
+
+    @Test
+    fun `documentIdentity uses SHA-256 avoiding 32-bit hashCode collisions and applyManyDirect catches bad paths`() = runBlocking {
+        // "Aa" and "BB" have identical 32-bit Java String.hashCode() == 2112.
+        assertEquals("Aa".hashCode(), "BB".hashCode())
+        assertNotEquals(
+            PlaylistDocumentHandle.documentIdentity("Aa"),
+            PlaylistDocumentHandle.documentIdentity("BB"),
+        )
+        assertEquals(64, PlaylistDocumentHandle.documentIdentity("Aa").length)
+
+        val target = storage("one", "")
+        val result = coordinator().applyManyDirect(
+            action = BatchAction.ADD_ONE,
+            canonicalNormalizedTrackPaths = listOf("Music/bad\nline.mp3"),
+            targets = listOf(target),
+            trackIdentityRedacted = "track",
+            approvalSource = "LIBRARY_BROWSER",
+        )
+        assertTrue(result is DirectBatchResult.Completed)
+        assertTrue((result as DirectBatchResult.Completed).outcome is OperationOutcome.FailedSafe)
+    }
+
+    @Test
+    fun `undo reads each target once before write and prunes undone backups`() = runBlocking {
+        val target = storage("one", "/storage/emulated/0/Music/one.mp3\n")
+        val coordinator = coordinator()
+        val applied = coordinator.apply(
+            coordinator.preview(BatchAction.ADD_ONE, "Music/song.mp3", listOf(target)),
+            "track",
+            "MANUAL",
+        ) as OperationOutcome.Changed
+        val readsBeforeUndo = target.readCount
+
+        val undone = coordinator.undo(applied.operationId) as OperationOutcome.Changed
+
+        assertEquals(1, undone.occurrencesChanged)
+        // 1 pre-write read + 1 post-write verification reread (not 3).
+        assertEquals(2, target.readCount - readsBeforeUndo)
+        val backupDir = context.noBackupFilesDir.resolve("phase6-playlist-backups")
+        val remainingBackups = backupDir.listFiles()?.map { it.name }.orEmpty()
+        assertTrue("Undone operation's backup should be pruned, found: $remainingBackups", remainingBackups.isEmpty())
     }
 
     private fun storage(identity: String, content: String) =

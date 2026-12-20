@@ -1,7 +1,9 @@
 package io.github.shmemcat.shmemplay.domain
 
+import java.util.Locale
+
 object PlaylistNames {
-    private val forbidden = Regex("[\\\\/:*?\"<>|\\r\\n]")
+    private val forbidden = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]")
     private val reserved = setOf("CON", "PRN", "AUX", "NUL") +
         (1..9).flatMap { listOf("COM$it", "LPT$it") }
 
@@ -15,8 +17,11 @@ object PlaylistNames {
             trimmed.endsWith(".m3u", true) -> trimmed.dropLast(4)
             else -> trimmed
         }
-        require(base.uppercase() !in reserved) { "playlist-name-is-reserved" }
         require(base.isNotBlank()) { "playlist-name-is-blank" }
+        require(base != "." && base != "..") { "playlist-name-is-reserved" }
+        require(!base.endsWith('.') && !base.endsWith(' ')) { "playlist-name-has-reserved-ending" }
+        val leadingStem = base.substringBefore('.').trimEnd().uppercase(Locale.ROOT)
+        require(leadingStem !in reserved) { "playlist-name-is-reserved" }
         return if (trimmed.endsWith(".m3u", true) || trimmed.endsWith(".m3u8", true)) {
             trimmed
         } else {

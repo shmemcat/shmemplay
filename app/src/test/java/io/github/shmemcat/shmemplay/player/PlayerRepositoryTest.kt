@@ -269,5 +269,103 @@ class PlayerRepositoryTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun markUnavailablePreservesErrorMessageAndReleasesActiveEngine() {
+        val directory = Files.createTempDirectory("unavailable-error-test").toFile()
+        val tracks = listOf(QueueTrack("a", "content://a", "Song A", durationMs = 60_000L))
+        File(directory, "player-queues-v1.bin").outputStream().use { QueueCodec.write(QueueBook().create("q", "Queue", tracks, "a"), it) }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val repository = PlayerRepository(context)
+        try {
+            waitUntil { repository.state.value.ready }
+            val engine = Engine(); repository.attach(engine)
+            engine.playing = true
+            repository.markUnavailable("a", "Saved song missing", pauseIfActive = true)
+            waitUntil { repository.state.value.book.active!!.entries.single().unavailable }
+            assertEquals("Saved song missing", repository.state.value.error)
+            assertFalse(engine.playing)
+        } finally {
+            repository.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun seekByAccumulatesRapidTapsAndTickDoesNotReemitUiState() {
+        val directory = Files.createTempDirectory("seekby-tick-test").toFile()
+        val tracks = listOf(QueueTrack("a", "content://a", "Song A", durationMs = 120_000L))
+        File(directory, "player-queues-v1.bin").outputStream().use { QueueCodec.write(QueueBook().create("q", "Queue", tracks, "a"), it) }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val repository = PlayerRepository(context)
+        try {
+            waitUntil { repository.state.value.ready }
+            val engine = Engine(); repository.attach(engine)
+            engine.playing = true
+            val initialBinMod = File(directory, "player-queues-v1.bin").lastModified()
+            val initialRevision = repository.state.value.book.revision
+            repository.seekBy(10_000L)
+            repository.seekBy(10_000L)
+            repository.seekBy(10_000L)
+            waitUntil { engine.positionMs == 30_000L }
+            assertEquals(30_000L, repository.positionMs.value)
+            assertEquals(initialRevision, repository.state.value.book.revision)
+            assertEquals(initialBinMod, File(directory, "player-queues-v1.bin").lastModified())
+            assertTrue(File(directory, "player-positions-v1.json").exists())
+
+            val beforeState = repository.state.value
+            engine.positionMs = 31_500L
+            repository.tick()
+            assertEquals(31_500L, repository.positionMs.value)
+            assertSame(beforeState, repository.state.value)
+        } finally {
+            repository.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun resetCorruptStoreArchivesFileAndUnlocksRepository() {
+        val directory = Files.createTempDirectory("corrupt-reset-test").toFile()
+        val corruptBytes = byteArrayOf(9, 8, 7, 6)
+        File(directory, "player-queues-v1.bin").writeBytes(corruptBytes)
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val repository = PlayerRepository(context)
+        try {
+            waitUntil { repository.state.value.corruptStore }
+            assertFalse(repository.state.value.ready)
+            repository.resetCorruptStore()
+            waitUntil { repository.state.value.ready && !repository.state.value.corruptStore }
+            assertNull(repository.state.value.error)
+            val archived = directory.listFiles()?.firstOrNull { it.name.startsWith("player-queues-v1.bin.corrupt-") }
+            assertNotNull(archived)
+            assertArrayEquals(corruptBytes, archived!!.readBytes())
+        } finally {
+            repository.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun sortClearsShuffleAndMetadataUpdatePropagatesToSavedQueues() {
+        val directory = Files.createTempDirectory("sort-meta-test").toFile()
+        val tracks = listOf(
+            QueueTrack("b", "content://b", "Beta"),
+            QueueTrack("a", "content://a", "Alpha"),
+        )
+        val book = QueueBook().create("q", "Queue", tracks, "b", shuffle = true)
+        File(directory, "player-queues-v1.bin").outputStream().use { QueueCodec.write(book, it) }
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
+        val repository = PlayerRepository(context)
+        try {
+            waitUntil { repository.state.value.ready }
+            repository.sort("q", "Title")
+            waitUntil { !repository.state.value.book.active!!.policy.shuffle }
+            assertEquals(listOf("a", "b"), repository.state.value.book.active!!.entries.map { it.id })
+
+            repository.updateTrackMetadata("a", title = "Alpha Edited", artist = "New Artist")
+            waitUntil { repository.state.value.book.active!!.entries.first { it.id == "a" }.title == "Alpha Edited" }
+            assertEquals("New Artist", repository.state.value.book.active!!.entries.first { it.id == "a" }.artist)
+        } finally {
+            repository.close()
+            directory.deleteRecursively()
+        }
+    }
 }
 

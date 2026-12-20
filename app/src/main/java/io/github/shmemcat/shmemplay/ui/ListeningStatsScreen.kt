@@ -43,8 +43,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,10 +67,12 @@ import io.github.shmemcat.shmemplay.player.RankedArtistStat
 import io.github.shmemcat.shmemplay.player.RankedSongStat
 import io.github.shmemcat.shmemplay.player.SkippedTrackCsvRow
 import io.github.shmemcat.shmemplay.player.WrappedAggregator
+import io.github.shmemcat.shmemplay.player.WrappedSummary
 import io.github.shmemcat.shmemplay.player.listeningTrackKey
 import io.github.shmemcat.shmemplay.playlists.PlaylistSnapshot
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -114,7 +118,11 @@ internal fun ListeningStatsScreen(
     var songOptionsTrack by remember { mutableStateOf<LibraryTrack?>(null) }
 
     val periodMode = StatsPeriodMode.valueOf(periodModeName)
-    val libraryByKey = remember(tracks) { tracks.associateBy { it.listeningTrackKey() } }
+    val libraryByKey by produceState<Map<String, LibraryTrack>>(emptyMap(), tracks) {
+        value = withContext(Dispatchers.Default) {
+            tracks.associateBy { it.listeningTrackKey().lowercase(Locale.ROOT) }
+        }
+    }
 
     val availableMonths by statsRepo.observeAvailableMonths().collectAsState(initial = emptyList())
     val availableYears = remember(availableMonths, nowMonth) {
@@ -136,75 +144,91 @@ internal fun ListeningStatsScreen(
         }
     }
     val rawPeriodPlays by periodPlaysFlow.collectAsState(initial = emptyList())
-    val wrapped = remember(rawPeriodPlays, libraryByKey) {
-        val enriched = rawPeriodPlays.map { record ->
-            val live = libraryByKey[record.trackKey]
-            if (live != null) {
-                record.copy(title = live.title, artist = live.artist, album = live.album)
-            } else {
-                record
+    val wrapped by produceState(WrappedSummary(0, 0L, 0, 0, emptyList(), emptyList()), rawPeriodPlays, libraryByKey) {
+        value = withContext(Dispatchers.Default) {
+            val enriched = rawPeriodPlays.map { record ->
+                val live = libraryByKey[record.trackKey.lowercase(Locale.ROOT)]
+                if (live != null) {
+                    record.copy(title = live.title, artist = live.artist, album = live.album)
+                } else {
+                    record
+                }
             }
+            WrappedAggregator.aggregate(enriched)
         }
-        WrappedAggregator.aggregate(enriched)
     }
 
     val mostSkipped by statsRepo.observeMostSkipped().collectAsState(initial = emptyList())
     val allTimePlays by statsRepo.observeAllTimePlayTotals().collectAsState(initial = emptyMap())
     val skipCounterSince by statsRepo.skipCounterSinceEpochMs.collectAsState()
 
-    val playlistsByTrackKey = remember(playlists, tracks) {
-        val map = linkedMapOf<String, LinkedHashSet<String>>()
-        for (snapshot in playlists) {
-            if (snapshot.live) continue
-            val name = snapshot.document.displayName
-            for (entry in snapshot.entries) {
-                val track = entry.track
-                if (track != null) {
-                    map.getOrPut(track.listeningTrackKey()) { linkedSetOf() }.add(name)
-                }
-                if (entry.normalizedPath.isNotBlank()) {
-                    map.getOrPut("path:${entry.normalizedPath}") { linkedSetOf() }.add(name)
-                }
-            }
-        }
-        map.mapValues { (_, names) -> names.toList() }
-    }
+    val latestTracks by rememberUpdatedState(tracks)
+    val latestPlaylists by rememberUpdatedState(playlists)
 
     val exportSkipsCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val rows = mostSkipped.mapIndexed { index, entity ->
-            val live = libraryByKey[entity.trackKey]
-            val canonicalPath = live?.canonicalPlaylistPath
-                ?: entity.trackKey.removePrefix("path:").takeIf { entity.trackKey.startsWith("path:") }.orEmpty()
-            val filename = live?.displayName
-                ?: canonicalPath.substringAfterLast('/', "")
-            SkippedTrackCsvRow(
-                rank = index + 1,
-                skipCount = entity.skipCount,
-                playCount = allTimePlays[entity.trackKey] ?: 0,
-                title = live?.title ?: entity.title,
-                artist = live?.artist ?: entity.artist,
-                album = live?.album ?: entity.album,
-                filename = filename,
-                canonicalPath = canonicalPath,
-                playlists = playlistsByTrackKey[entity.trackKey].orEmpty(),
-                lastSkippedAtIso = Instant.ofEpochMilli(entity.lastSkippedAtEpochMs).toString(),
-                inLibrary = live != null,
-            )
-        }
+        val currentTracks = latestTracks
+        val currentPlaylists = latestPlaylists
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // Query Room directly so Activity recreation during the system file picker never exports 0 rows.
+                    val freshSkipped = statsRepo.observeMostSkipped().first()
+                    val freshPlays = statsRepo.observeAllTimePlayTotals().first()
+                    val freshLibraryByKey = currentTracks.associateBy {
+                        it.listeningTrackKey().lowercase(Locale.ROOT)
+                    }
+                    val playlistsByLowerKey = linkedMapOf<String, LinkedHashSet<String>>()
+                    for (snapshot in currentPlaylists) {
+                        if (snapshot.live) continue
+                        val name = snapshot.document.displayName
+                        for (entry in snapshot.entries) {
+                            val track = entry.track
+                            if (track != null) {
+                                playlistsByLowerKey
+                                    .getOrPut(track.listeningTrackKey().lowercase(Locale.ROOT)) { linkedSetOf() }
+                                    .add(name)
+                            }
+                            if (entry.normalizedPath.isNotBlank()) {
+                                playlistsByLowerKey
+                                    .getOrPut("path:${entry.normalizedPath}".lowercase(Locale.ROOT)) { linkedSetOf() }
+                                    .add(name)
+                            }
+                        }
+                    }
+                    val rows = freshSkipped.mapIndexed { index, entity ->
+                        val lowerKey = entity.trackKey.lowercase(Locale.ROOT)
+                        val live = freshLibraryByKey[lowerKey]
+                        val canonicalPath = live?.canonicalPlaylistPath
+                            ?: entity.trackKey.removePrefix("path:").takeIf { entity.trackKey.startsWith("path:") }.orEmpty()
+                        val filename = live?.displayName
+                            ?: canonicalPath.substringAfterLast('/', "")
+                        SkippedTrackCsvRow(
+                            rank = index + 1,
+                            skipCount = entity.skipCount,
+                            playCount = freshPlays[entity.trackKey] ?: 0,
+                            title = live?.title ?: entity.title,
+                            artist = live?.artist ?: entity.artist,
+                            album = live?.album ?: entity.album,
+                            filename = filename,
+                            canonicalPath = canonicalPath,
+                            playlists = playlistsByLowerKey[lowerKey]?.toList().orEmpty(),
+                            lastSkippedAtIso = Instant.ofEpochMilli(entity.lastSkippedAtEpochMs).toString(),
+                            inLibrary = live != null,
+                        )
+                    }
                     val csv = ListeningStatsCsv.formatSkippedTracks(rows)
                     context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                         out.write(csv.toByteArray(Charsets.UTF_8))
+                        out.flush()
                     } ?: error("Could not open file for writing")
+                    rows.size
                 }
             }
             val message = result.fold(
-                onSuccess = { "Exported ${pluralize(rows.size, "skipped song")} to CSV" },
+                onSuccess = { count -> "Exported ${pluralize(count, "skipped song")} to CSV" },
                 onFailure = { "Export failed: ${it.message}" },
             )
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -256,7 +280,7 @@ internal fun ListeningStatsScreen(
             val shownArtists = if (expandArtists) wrapped.topArtists else wrapped.topArtists.take(5)
             val shownSongs = if (expandSongs) wrapped.topSongs else wrapped.topSongs.take(5)
             val playableTopTracks = remember(wrapped.topSongs, libraryByKey) {
-                wrapped.topSongs.mapNotNull { libraryByKey[it.trackKey] }
+                wrapped.topSongs.mapNotNull { libraryByKey[it.trackKey.lowercase(Locale.ROOT)] }
             }
 
             LazyColumn(
@@ -353,7 +377,7 @@ internal fun ListeningStatsScreen(
                         }
                     }
                     itemsIndexed(shownSongs, key = { _, song -> "song:${song.trackKey}" }) { index, song ->
-                        val libraryTrack = libraryByKey[song.trackKey]
+                        val libraryTrack = libraryByKey[song.trackKey.lowercase(Locale.ROOT)]
                         RankedSongRow(
                             rank = index + 1,
                             stat = song,
@@ -408,7 +432,7 @@ internal fun ListeningStatsScreen(
                     }
                 } else {
                     itemsIndexed(mostSkipped, key = { _, row -> "skip:${row.trackKey}" }) { index, row ->
-                        val libraryTrack = libraryByKey[row.trackKey]
+                        val libraryTrack = libraryByKey[row.trackKey.lowercase(Locale.ROOT)]
                         val plays = allTimePlays[row.trackKey] ?: 0
                         SkippedSongRow(
                             rank = index + 1,

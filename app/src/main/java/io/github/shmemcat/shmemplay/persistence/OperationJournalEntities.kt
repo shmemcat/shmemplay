@@ -162,6 +162,10 @@ interface PlaylistOperationDao {
     )
     suspend fun targets(operationId: String): List<PlaylistOperationTargetEntity>
 
+    @Transaction
+    @Query("SELECT * FROM playlist_operation ORDER BY created_at_epoch_ms DESC, operation_id DESC")
+    suspend fun historyWithTargets(): List<OperationWithTargets>
+
     @Query("SELECT * FROM playlist_operation ORDER BY created_at_epoch_ms DESC, operation_id DESC")
     suspend fun historyOperations(): List<PlaylistOperationEntity>
 

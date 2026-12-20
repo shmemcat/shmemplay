@@ -261,6 +261,18 @@ class BrowserSearchTest {
         assertEquals(changed, searchBrowser(request(BrowserSection.QUEUES, "renamed").copy(queue = replacement)).queueRows)
     }
 
+    @Test fun artistDetailFallsBackCaseInsensitivelyForListeningStatsLinks() {
+        val mixed = listOf(
+            track(10, "One", artist = "The Band"),
+            track(11, "Two", artist = "the band"),
+        )
+        val library = BrowserLibraryIndex.indexed(mixed)
+        val exact = searchBrowser(BrowserSearchRequest(library, null, null, BrowserSection.ARTISTS, BrowserDetail(DetailKind.ARTIST, "The Band"), "", "All"))
+        assertEquals(listOf(mixed[0]), exact.tracks)
+        val fallback = searchBrowser(BrowserSearchRequest(library, null, null, BrowserSection.ARTISTS, BrowserDetail(DetailKind.ARTIST, "THE BAND"), "", "All"))
+        assertEquals(mixed, fallback.tracks)
+    }
+
     @Test fun replacementIndexReflectsTagChangesAndOldIndexRemainsAnImmutableSnapshot() {
         val old = request(BrowserSection.SONGS, "renamed")
         assertTrue(searchBrowser(old).tracks.isEmpty())

@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class PlaylistEntry(val normalizedPath: String, val track: LibraryTrack?)
 
@@ -68,7 +69,9 @@ class PlaylistLibraryScanner internal constructor(
 
     private val resolver = context.contentResolver
     private val cacheLock = Any()
+    @Volatile
     private var loadedTreeUri: String? = null
+    private val cacheGeneration = AtomicLong(0L)
     private val cache = ConcurrentHashMap<String, CachedPlaylist>()
 
     private val byPathLock = Any()
@@ -96,11 +99,15 @@ class PlaylistLibraryScanner internal constructor(
         pruneMissing: Boolean = true,
     ): RawPlaylistScan = coroutineScope {
         val treeKey = treeUri.toString()
-        ensureCacheLoaded(treeKey)
+        val generation = ensureCacheLoaded(treeKey)
         val dirty = AtomicBoolean(false)
         if (pruneMissing) {
             val activeKeys = documents.mapTo(HashSet(documents.size)) { it.uri.toString() }
-            if (cache.keys.retainAll(activeKeys)) dirty.set(true)
+            synchronized(cacheLock) {
+                if (cacheGeneration.get() == generation && loadedTreeUri == treeKey) {
+                    if (cache.keys.retainAll(activeKeys)) dirty.set(true)
+                }
+            }
         }
         val semaphore = Semaphore(MAX_CONCURRENT_READS)
         val outcomes = documents.map { document ->
@@ -108,7 +115,7 @@ class PlaylistLibraryScanner internal constructor(
                 coroutineContext.ensureActive()
                 val uriKey = document.uri.toString()
                 val canUseMetadataCache = !forceRead && PlaylistSnapshotCacheStore.hasCacheableMetadata(document)
-                if (canUseMetadataCache) {
+                if (canUseMetadataCache && cacheGeneration.get() == generation && loadedTreeUri == treeKey) {
                     val cached = cache[uriKey]
                     if (cached != null &&
                         cached.displayName == document.displayName &&
@@ -120,7 +127,7 @@ class PlaylistLibraryScanner internal constructor(
                 }
                 semaphore.withPermit {
                     coroutineContext.ensureActive()
-                    readAndParseDocument(document, uriKey, dirty)
+                    readAndParseDocument(document, uriKey, treeKey, generation, dirty)
                 }
             }
         }.awaitAll()
@@ -133,7 +140,7 @@ class PlaylistLibraryScanner internal constructor(
                 is ReadOutcome.Warning -> warnings += outcome.message
             }
         }
-        if (dirty.get()) persistCache(treeKey)
+        if (dirty.get()) persistCache(treeKey, generation)
         RawPlaylistScan(playlists, warnings)
     }
 
@@ -178,31 +185,39 @@ class PlaylistLibraryScanner internal constructor(
         normalizedPaths: List<String>,
     ) {
         val treeKey = treeUri.toString()
-        ensureCacheLoaded(treeKey)
+        val generation = ensureCacheLoaded(treeKey)
         val uriKey = document.uri.toString()
-        if (PlaylistSnapshotCacheStore.hasCacheableMetadata(document)) {
-            cache[uriKey] = CachedPlaylist(
-                displayName = document.displayName,
-                sizeBytes = document.sizeBytes,
-                lastModifiedMs = document.lastModifiedMs,
-                normalizedPaths = normalizedPaths,
-            )
-        } else {
-            cache.remove(uriKey)
+        synchronized(cacheLock) {
+            if (cacheGeneration.get() != generation || loadedTreeUri != treeKey) return
+            if (PlaylistSnapshotCacheStore.hasCacheableMetadata(document)) {
+                cache[uriKey] = CachedPlaylist(
+                    displayName = document.displayName,
+                    sizeBytes = document.sizeBytes,
+                    lastModifiedMs = document.lastModifiedMs,
+                    normalizedPaths = normalizedPaths,
+                )
+            } else {
+                cache.remove(uriKey)
+            }
         }
-        persistCache(treeKey)
+        persistCache(treeKey, generation)
     }
 
     internal fun evict(treeUri: Uri, documentUri: Uri) {
         val treeKey = treeUri.toString()
-        ensureCacheLoaded(treeKey)
-        if (cache.remove(documentUri.toString()) != null) {
-            persistCache(treeKey)
+        val generation = ensureCacheLoaded(treeKey)
+        val removed = synchronized(cacheLock) {
+            if (cacheGeneration.get() != generation || loadedTreeUri != treeKey) return
+            cache.remove(documentUri.toString()) != null
+        }
+        if (removed) {
+            persistCache(treeKey, generation)
         }
     }
 
     internal fun clearCache() {
         synchronized(cacheLock) {
+            cacheGeneration.incrementAndGet()
             loadedTreeUri = null
             cache.clear()
         }
@@ -212,6 +227,8 @@ class PlaylistLibraryScanner internal constructor(
     private fun readAndParseDocument(
         document: PlaylistDocument,
         uriKey: String,
+        treeKey: String,
+        generation: Long,
         dirty: AtomicBoolean,
     ): ReadOutcome {
         val parsed = try {
@@ -229,7 +246,11 @@ class PlaylistLibraryScanner internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            if (cache.remove(uriKey) != null) dirty.set(true)
+            synchronized(cacheLock) {
+                if (cacheGeneration.get() == generation && loadedTreeUri == treeKey) {
+                    if (cache.remove(uriKey) != null) dirty.set(true)
+                }
+            }
             return ReadOutcome.Warning("${document.displayName}: ${failure.javaClass.simpleName}")
         }
         return when (parsed) {
@@ -241,21 +262,31 @@ class PlaylistLibraryScanner internal constructor(
                     lastModifiedMs = document.lastModifiedMs,
                     normalizedPaths = paths,
                 )
-                val previous = cache.put(uriKey, updated)
-                if (previous != updated) dirty.set(true)
+                synchronized(cacheLock) {
+                    if (cacheGeneration.get() == generation && loadedTreeUri == treeKey) {
+                        val previous = cache.put(uriKey, updated)
+                        if (previous != updated) dirty.set(true)
+                    }
+                }
                 ReadOutcome.Parsed(RawPlaylist(document, paths))
             }
             is ParseResult.Failure -> {
-                if (cache.remove(uriKey) != null) dirty.set(true)
+                synchronized(cacheLock) {
+                    if (cacheGeneration.get() == generation && loadedTreeUri == treeKey) {
+                        if (cache.remove(uriKey) != null) dirty.set(true)
+                    }
+                }
                 ReadOutcome.Warning("${document.displayName}: ${parsed.error.code}")
             }
         }
     }
 
-    private fun ensureCacheLoaded(treeKey: String) {
-        if (loadedTreeUri == treeKey) return
-        synchronized(cacheLock) {
-            if (loadedTreeUri == treeKey) return
+    private fun ensureCacheLoaded(treeKey: String): Long {
+        val currentGen = cacheGeneration.get()
+        if (loadedTreeUri == treeKey) return currentGen
+        return synchronized(cacheLock) {
+            if (loadedTreeUri == treeKey) return@synchronized cacheGeneration.get()
+            val nextGen = cacheGeneration.incrementAndGet()
             cache.clear()
             cacheStore.load(treeKey).forEach { (uri, entry) ->
                 cache[uri] = CachedPlaylist(
@@ -266,12 +297,13 @@ class PlaylistLibraryScanner internal constructor(
                 )
             }
             loadedTreeUri = treeKey
+            nextGen
         }
     }
 
-    private fun persistCache(treeKey: String) {
+    private fun persistCache(treeKey: String, expectedGeneration: Long) {
         val snapshot = synchronized(cacheLock) {
-            if (loadedTreeUri != treeKey) return
+            if (cacheGeneration.get() != expectedGeneration || loadedTreeUri != treeKey) return
             cache.entries.mapNotNull { (uri, entry) ->
                 val size = entry.sizeBytes ?: return@mapNotNull null
                 val modified = entry.lastModifiedMs ?: return@mapNotNull null

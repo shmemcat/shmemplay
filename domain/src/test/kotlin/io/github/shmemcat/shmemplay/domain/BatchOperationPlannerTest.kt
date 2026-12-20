@@ -74,6 +74,30 @@ class BatchOperationPlannerTest {
         }
     }
 
+    @Test
+    fun `dotted capital I matches itself on add and remove regardless of locale`() {
+        val originalLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("tr", "TR"))
+            val dotted = "Music/\u0130stanbul.mp3"
+            val addPlan = BatchOperationPlannerV1.plan(
+                BatchAction.ADD_ONE,
+                dotted,
+                listOf(target("one", "/storage/emulated/0/$dotted\n")),
+            )
+            assertEquals("already-present", (addPlan.targets.single() as BatchTargetDecision.Skip).reason)
+
+            val manyAdd = ManyTrackBatchOperationPlannerV2.plan(
+                BatchAction.ADD_ONE,
+                listOf("Music/Item.mp3"),
+                listOf(target("one", "/storage/emulated/0/Music/item.mp3\n")),
+            )
+            assertEquals("all-already-present", (manyAdd.targets.single() as BatchTargetDecision.Skip).reason)
+        } finally {
+            java.util.Locale.setDefault(originalLocale)
+        }
+    }
+
     private fun target(identity: String, content: String) = BatchTargetInput(
         documentIdentity = identity,
         displayName = "$identity.m3u",

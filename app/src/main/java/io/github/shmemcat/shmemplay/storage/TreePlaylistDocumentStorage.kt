@@ -3,8 +3,11 @@ package io.github.shmemcat.shmemplay.storage
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.core.net.toUri
 import io.github.shmemcat.shmemplay.playlists.PlaylistDocument
+import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
+import java.security.MessageDigest
 
 data class PlaylistDocumentHandle(
     val treeUri: String,
@@ -16,11 +19,22 @@ data class PlaylistDocumentHandle(
         get() = documentIdentity(documentId)
 
     companion object {
-        fun documentIdentity(documentId: String): String =
-            documentId.hashCode().toUInt().toString(16)
+        fun documentIdentity(documentId: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(documentId.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
         fun documentIdentity(documentUri: Uri): String =
             documentIdentity(DocumentsContract.getDocumentId(documentUri))
+
+        /** Legacy 8-hex hashCode identity retained only for matching pre-upgrade journal rows. */
+        fun legacyDocumentIdentity(documentId: String): String =
+            documentId.hashCode().toUInt().toString(16)
+
+        fun matchesIdentity(documentUri: Uri, expectedIdentity: String): Boolean {
+            val documentId = DocumentsContract.getDocumentId(documentUri)
+            return documentIdentity(documentId) == expectedIdentity ||
+                legacyDocumentIdentity(documentId) == expectedIdentity
+        }
     }
 }
 
@@ -49,8 +63,8 @@ class TreePlaylistDocumentStorageFactory(private val context: Context) {
     }
 
     private fun validate(handle: PlaylistDocumentHandle) {
-        val treeUri = Uri.parse(handle.treeUri)
-        val documentUri = Uri.parse(handle.documentUri)
+        val treeUri = handle.treeUri.toUri()
+        val documentUri = handle.documentUri.toUri()
         check(DocumentsContract.getDocumentId(documentUri) == handle.documentId) {
             "document-id-mismatch"
         }
@@ -69,8 +83,9 @@ class TreePlaylistDocumentStorageFactory(private val context: Context) {
         )?.use { cursor ->
             check(cursor.moveToFirst()) { "playlist-document-missing" }
             check(cursor.getString(0) == handle.documentId) { "provider-document-id-mismatch" }
-            check(cursor.getString(1) == handle.displayName) { "playlist-document-renamed" }
-            check(cursor.getString(1).isPlaylistName()) { "not-playlist-document" }
+            val currentName = cursor.getString(1)
+            check(currentName == handle.displayName) { "playlist-document-renamed" }
+            check(currentName.isPlaylistName()) { "not-playlist-document" }
         } ?: error("provider-returned-no-cursor")
     }
 
@@ -87,15 +102,28 @@ private class SafTreePlaylistDocumentStorage(
 
     override fun readExact(): ByteArray {
         validate(handle)
-        return resolver.openInputStream(Uri.parse(handle.documentUri))?.use { it.readBytes() }
-            ?: throw FileNotFoundException("playlist-input-unavailable")
+        return resolver.openInputStream(handle.documentUri.toUri())?.use { input ->
+            val output = ByteArrayOutputStream(16 * 1024)
+            val buffer = ByteArray(8 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(output.size() + count <= MAX_PLAYLIST_BYTES) { "playlist-too-large" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        } ?: throw FileNotFoundException("playlist-input-unavailable")
     }
 
     override fun overwriteExact(bytes: ByteArray) {
         validate(handle)
-        resolver.openOutputStream(Uri.parse(handle.documentUri), "rwt")?.use { output ->
+        resolver.openOutputStream(handle.documentUri.toUri(), "rwt")?.use { output ->
             output.write(bytes)
             output.flush()
         } ?: throw FileNotFoundException("playlist-output-unavailable")
+    }
+
+    private companion object {
+        const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
     }
 }

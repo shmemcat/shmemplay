@@ -4,8 +4,11 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Entity(
@@ -65,41 +68,77 @@ data class TrackPlayTotalRow(
 
 @Dao
 interface ListeningStatsDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSkipIgnore(entity: TrackSkipStatEntity): Long
+
     @Query(
         """
-        INSERT INTO track_skip_stats (
-            track_key, title, artist, album, skip_count, last_skipped_at_epoch_ms
-        ) VALUES (:trackKey, :title, :artist, :album, 1, :skippedAtEpochMs)
-        ON CONFLICT(track_key) DO UPDATE SET
+        UPDATE track_skip_stats SET
             skip_count = skip_count + 1,
-            title = excluded.title,
-            artist = excluded.artist,
-            album = excluded.album,
-            last_skipped_at_epoch_ms = excluded.last_skipped_at_epoch_ms
+            title = :title,
+            artist = :artist,
+            album = :album,
+            last_skipped_at_epoch_ms = :skippedAtEpochMs
+        WHERE track_key = :trackKey
         """,
     )
+    suspend fun incrementSkip(
+        trackKey: String,
+        title: String,
+        artist: String,
+        album: String,
+        skippedAtEpochMs: Long,
+    ): Int
+
+    @Transaction
     suspend fun recordSkip(
         trackKey: String,
         title: String,
         artist: String,
         album: String,
         skippedAtEpochMs: Long,
-    )
+    ) {
+        val inserted = insertSkipIgnore(
+            TrackSkipStatEntity(
+                trackKey = trackKey,
+                title = title,
+                artist = artist,
+                album = album,
+                skipCount = 1,
+                lastSkippedAtEpochMs = skippedAtEpochMs,
+            ),
+        )
+        if (inserted == -1L) {
+            incrementSkip(trackKey, title, artist, album, skippedAtEpochMs)
+        }
+    }
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMonthlyPlayIgnore(entity: TrackMonthlyPlayEntity): Long
 
     @Query(
         """
-        INSERT INTO track_monthly_plays (
-            year_month, track_key, title, artist, album, play_count, listened_ms, last_played_at_epoch_ms
-        ) VALUES (:yearMonth, :trackKey, :title, :artist, :album, 1, :listenedMs, :playedAtEpochMs)
-        ON CONFLICT(year_month, track_key) DO UPDATE SET
+        UPDATE track_monthly_plays SET
             play_count = play_count + 1,
-            listened_ms = listened_ms + excluded.listened_ms,
-            title = excluded.title,
-            artist = excluded.artist,
-            album = excluded.album,
-            last_played_at_epoch_ms = excluded.last_played_at_epoch_ms
+            listened_ms = listened_ms + :listenedMs,
+            title = :title,
+            artist = :artist,
+            album = :album,
+            last_played_at_epoch_ms = :playedAtEpochMs
+        WHERE year_month = :yearMonth AND track_key = :trackKey
         """,
     )
+    suspend fun incrementMonthlyPlay(
+        yearMonth: Int,
+        trackKey: String,
+        title: String,
+        artist: String,
+        album: String,
+        listenedMs: Long,
+        playedAtEpochMs: Long,
+    ): Int
+
+    @Transaction
     suspend fun recordPlay(
         yearMonth: Int,
         trackKey: String,
@@ -108,7 +147,23 @@ interface ListeningStatsDao {
         album: String,
         listenedMs: Long,
         playedAtEpochMs: Long,
-    )
+    ) {
+        val inserted = insertMonthlyPlayIgnore(
+            TrackMonthlyPlayEntity(
+                yearMonth = yearMonth,
+                trackKey = trackKey,
+                title = title,
+                artist = artist,
+                album = album,
+                playCount = 1,
+                listenedMs = listenedMs,
+                lastPlayedAtEpochMs = playedAtEpochMs,
+            ),
+        )
+        if (inserted == -1L) {
+            incrementMonthlyPlay(yearMonth, trackKey, title, artist, album, listenedMs, playedAtEpochMs)
+        }
+    }
 
     @Query(
         """

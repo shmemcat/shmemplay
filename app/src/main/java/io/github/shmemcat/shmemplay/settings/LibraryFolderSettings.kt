@@ -1,6 +1,7 @@
 package io.github.shmemcat.shmemplay.settings
 
 import android.content.Context
+import androidx.core.content.edit
 
 class LibraryFolderSettings(context: Context) {
     private val preferences = context.getSharedPreferences("library-folders-v1", Context.MODE_PRIVATE)
@@ -12,10 +13,10 @@ class LibraryFolderSettings(context: Context) {
     }
 
     fun save(folders: Set<String>) {
-        preferences.edit()
-            .putBoolean(CONFIGURED, true)
-            .putStringSet(FOLDERS, folders)
-            .apply()
+        preferences.edit {
+            putBoolean(CONFIGURED, true)
+            putStringSet(FOLDERS, folders)
+        }
     }
 
     private companion object {

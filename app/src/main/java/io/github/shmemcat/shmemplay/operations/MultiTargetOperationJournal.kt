@@ -5,6 +5,21 @@ import io.github.shmemcat.shmemplay.persistence.AppDatabase
 import io.github.shmemcat.shmemplay.persistence.PlaylistOperationEntity
 import io.github.shmemcat.shmemplay.persistence.PlaylistOperationTargetEntity
 
+enum class JournalState {
+    PENDING,
+    BACKED_UP,
+    WRITE_INTENT,
+    WRITTEN,
+    VERIFYING,
+    SUCCEEDED,
+    SKIPPED,
+    ROLLBACK_INTENT,
+    ROLLED_BACK,
+    RECOVERY_REQUIRED,
+    FAILED_SAFE,
+    UNDONE,
+}
+
 data class MultiTargetJournalOperation(
     val operationId: String,
     val action: String,
@@ -62,6 +77,14 @@ interface MultiTargetOperationJournal {
     ) {
         updateTarget(operationId, targetOrder, JournalState.WRITE_INTENT)
         if (updateOperationRow) updateOperation(operationId, JournalState.WRITE_INTENT, now)
+    }
+    suspend fun completeUndo(
+        undoOperationId: String,
+        originalOperationId: String,
+        now: Long,
+    ) {
+        updateOperation(undoOperationId, JournalState.SUCCEEDED, now)
+        updateOperation(originalOperationId, JournalState.UNDONE, now)
     }
     suspend fun get(operationId: String): MultiTargetJournalOperation?
     suspend fun nonTerminal(): List<MultiTargetJournalOperation>
@@ -138,18 +161,35 @@ class RoomMultiTargetOperationJournal(private val database: AppDatabase) :
         }
     }
 
+    override suspend fun completeUndo(
+        undoOperationId: String,
+        originalOperationId: String,
+        now: Long,
+    ) = database.withTransaction {
+        val undoUpdated = dao.updateOperationState(
+            operationId = undoOperationId,
+            state = JournalState.SUCCEEDED.name,
+            updatedAtEpochMs = now,
+            errorCode = null,
+        )
+        check(undoUpdated == 1) { "journal-operation-missing" }
+        val originalUpdated = dao.updateOperationState(
+            operationId = originalOperationId,
+            state = JournalState.UNDONE.name,
+            updatedAtEpochMs = now,
+            errorCode = null,
+        )
+        check(originalUpdated == 1) { "journal-operation-missing" }
+    }
+
     override suspend fun get(operationId: String): MultiTargetJournalOperation? =
-        dao.get(operationId)?.let { row ->
-            row.operation.toModel(dao.targets(operationId))
-        }
+        dao.get(operationId)?.let { row -> row.operation.toModel(row.targets) }
 
     override suspend fun nonTerminal(): List<MultiTargetJournalOperation> =
-        dao.nonTerminal().map { row -> row.operation.toModel(dao.targets(row.operation.operationId)) }
+        dao.nonTerminal().map { row -> row.operation.toModel(row.targets) }
 
     override suspend fun history(): List<MultiTargetJournalOperation> =
-        dao.historyOperations().map { operation ->
-            operation.toModel(dao.targets(operation.operationId))
-        }
+        dao.historyWithTargets().map { row -> row.operation.toModel(row.targets) }
 
     override suspend fun hasBlockingOperation(): Boolean = dao.blockingCount() != 0
 

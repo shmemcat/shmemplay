@@ -124,9 +124,48 @@ class QueuesTest {
         assertEquals(777, result.book.active!!.positionMs)
     }
     @Test fun noWrapStopsAtLastAndWrapUsesPickerOrder() {
-        val b = book().edit("one") { it.positioned("D").copy(policy = QueuePolicy(queueEnd = QueueEnd.NEXT_QUEUE)) }
+        val b = book().edit("one") { it.positioned("D", 99_000).copy(policy = QueuePolicy(queueEnd = QueueEnd.NEXT_QUEUE)) }
         assertFalse(b.ended().play)
-        assertTrue(b.edit("one") { it.copy(policy = it.policy.copy(wrapQueues = true)) }.ended().play)
+        val wrapped = b.edit("one") { it.copy(policy = it.policy.copy(wrapQueues = true, resumeNext = true)) }.ended()
+        assertTrue(wrapped.play)
+        assertEquals("A", wrapped.book.active!!.currentId)
+        assertEquals(0L, wrapped.book.active!!.positionMs)
+    }
+    @Test fun selfWrapWithResetAtEndAndShuffleUsesReshuffledFirstEntry() {
+        val b = book().edit("one") {
+            it.shuffled(true, Random(3))
+                .let { q -> q.positioned(q.entries.last().id, 88_000) }
+                .copy(policy = it.policy.copy(queueEnd = QueueEnd.NEXT_QUEUE, wrapQueues = true, resetAtEnd = true, resumeNext = true, shuffle = true))
+        }
+        val wrapped = b.ended(random = Random(99))
+        assertTrue(wrapped.play)
+        val active = wrapped.book.active!!
+        assertEquals(active.entries.first().id, active.currentId)
+        assertEquals(0L, active.positionMs)
+    }
+    @Test fun insertPreservesCurrentPositionOnAppendAndRefreshesUnavailableCopy() {
+        val withUnavailable = book().active!!.copy(
+            entries = book().active!!.entries.map { if (it.id == "C") it.copy(title = "Stale", unavailable = true) else it }
+        )
+        val updated = withUnavailable.insert(
+            listOf(
+                QueueTrack("B", "content://music/B", "B"),
+                QueueTrack("C", "content://music/C", "Fresh C", unavailable = false),
+            ),
+            afterCurrent = false,
+        )
+        assertEquals(listOf("A", "B", "D", "C"), updated.entries.map { it.id })
+        assertEquals("B", updated.currentId)
+        val refreshedC = updated.entries.first { it.id == "C" }
+        assertFalse(refreshedC.unavailable)
+        assertEquals("Fresh C", refreshedC.title)
+    }
+    @Test fun activateRejectsExplicitUnavailableEntry() {
+        val b = book().edit("one") {
+            it.copy(entries = it.entries.map { t -> if (t.id == "C") t.copy(unavailable = true) else t })
+        }
+        val attempted = b.activate("one", "C")
+        assertEquals("B", attempted.active!!.currentId)
     }
     @Test fun stopAfterIsOneShotAndQueueSpecific() {
         val b = book().edit("one") { it.copy(stopAfterId = "B", policy = QueuePolicy(songEnd = SongEnd.REPEAT)) }

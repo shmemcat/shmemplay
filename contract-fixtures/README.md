@@ -21,3 +21,9 @@ without changing its per-playlist `cases` schema. Consumers should validate
 deterministic mutation order, reverse rollback order, material-reread
 reconfirmation, and each target's expected transformed paths; outcome labels
 describe coordinator behavior that remains backend-specific.
+
+Manifest version 2 pins SHA-256 digests for each category manifest and freezes
+cross-repo edge cases: collapse-then-strip path normalization, strict UTF-16/32
+decoding, ASCII-only whitespace trimming (preserving U+00A0 NBSP), trimmed
+`#EXTINF` duration integers, NFC writer output, `/` root-prefix behavior, and
+NUL/slash-only/prefix injection rejections.

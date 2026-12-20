@@ -1,7 +1,6 @@
 package io.github.shmemcat.shmemplay.playlists
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
@@ -14,14 +13,11 @@ import io.github.shmemcat.shmemplay.domain.CanonicalAbsolutePrimaryPathPlan
 import io.github.shmemcat.shmemplay.domain.M3uWriterV1
 import io.github.shmemcat.shmemplay.domain.NestedPlaylistRules
 import io.github.shmemcat.shmemplay.domain.PRIMARY_STORAGE_ROOT
-import io.github.shmemcat.shmemplay.domain.PlaylistRecipe
-import io.github.shmemcat.shmemplay.domain.PlaylistRecipeEvaluatorV1
-import io.github.shmemcat.shmemplay.domain.PlaylistRule
 import io.github.shmemcat.shmemplay.domain.PlaylistRuleNode
 import io.github.shmemcat.shmemplay.domain.RecipeEvaluation
-import io.github.shmemcat.shmemplay.domain.RecipeMatch
 import io.github.shmemcat.shmemplay.operations.BatchPreview
 import io.github.shmemcat.shmemplay.operations.DirectBatchResult
+import io.github.shmemcat.shmemplay.operations.JournalState
 import io.github.shmemcat.shmemplay.operations.MultiTargetOperationCoordinator
 import io.github.shmemcat.shmemplay.operations.OperationOutcome
 import io.github.shmemcat.shmemplay.operations.PlaylistDocumentStorageResolver
@@ -51,28 +47,20 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     private val treeService = SafPlaylistTreeService(application)
     private val playlistScanner = PlaylistLibraryScanner(application)
     private val documentStorage = TreePlaylistDocumentStorageFactory(application)
-    private val recipes = PlaylistRecipeStore(application)
     private val localRecipes = LocalPlaylistRecipes(application)
     private val snapshots = LibrarySnapshotStore(application)
     private var playlistsJob: Job? = null
+    private var livePlaylistsJob: Job? = null
     private val coordinator = MultiTargetOperationCoordinator(
         storageResolver = PlaylistDocumentStorageResolver(::openDiscoveredStorage),
         backups = ExactByteBackupRepository(application),
         journal = RoomMultiTargetOperationJournal(AppDatabase.get(application)),
     )
-    private val mutableState = mutableStateOf(
-        LibraryBrowserState(
-            recipes = recipes.load(),
-            localRecipes = runCatching { localRecipes.load() }.getOrDefault(emptyList()),
-        ),
-    )
+    private val mutableState = mutableStateOf(LibraryBrowserState())
     private var pendingPreview: BatchPreview? = null
     private var libraryJob: Job? = null
     private var revalidateJob: Job? = null
     private var recoveryChecked = false
-    private var cachedAllTracks: List<LibraryTrack> = emptyList()
-    private var cachedIncludedFolders: Set<String> = emptySet()
-    private var cachedFilteredTracks: List<LibraryTrack> = emptyList()
     @Volatile
     private var discoveredDocuments: List<PlaylistDocument> = emptyList()
 
@@ -84,66 +72,64 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             val audioGranted = AudioPermissionPolicy.isGranted(application)
             val grantDeferred = async(Dispatchers.IO) { treeSettings.revalidate() }
             val snapshotDeferred = async(Dispatchers.IO) { snapshots.load() }
-            val rawPlaylistsDeferred = async(Dispatchers.IO) {
-                if (!audioGranted) return@async null
-                val treeUri = (grantDeferred.await() as? PlaylistTreeGrantState.Valid)?.treeUri
-                    ?: return@async null
-                treeService.discoverDirectChildren(treeUri).map { documents ->
-                    playlistScanner.readRaw(treeUri, documents, forceRead = false)
-                }
+            val foldersDeferred = async(Dispatchers.IO) { folderSettings.load() }
+            val recipesDeferred = async(Dispatchers.IO) {
+                runCatching { localRecipes.load() }.getOrDefault(emptyList())
             }
             val cached = snapshotDeferred.await()
             val grant = grantDeferred.await()
-            mutableState.value = mutableState.value.copy(grant = grant)
+            val savedFolders = foldersDeferred.await()
+            val loadedRecipes = recipesDeferred.await()
+            mutableState.value = mutableState.value.copy(
+                grant = grant,
+                localRecipes = loadedRecipes,
+            )
+            refreshOperationJournalState()
             if (cached == null) {
-                rawPlaylistsDeferred.cancel()
                 refreshLibrary()
             } else if (!audioGranted) {
-                rawPlaylistsDeferred.cancel()
                 mutableState.value = mutableState.value.copy(permissionRequired = true, loadingLibrary = false)
             } else {
-                showTracks(cached.tracks)
-                if (grant !is PlaylistTreeGrantState.Valid) {
-                    updatePlaylistScan(PlaylistLibraryScan(emptyList(), emptyList()))
-                    mutableState.value = mutableState.value.copy(loadingPlaylists = false)
-                    refreshLivePlaylists()
-                } else {
-                    mutableState.value = mutableState.value.copy(loadingPlaylists = true)
-                    playlistsJob = viewModelScope.launch {
-                        val tracks = currentTracks()
-                        val rawResult = rawPlaylistsDeferred.await()
-                        val result = rawResult?.map { raw ->
-                            withContext(Dispatchers.Default) { playlistScanner.link(raw, tracks) }
-                        } ?: Result.success(PlaylistLibraryScan(emptyList(), emptyList()))
-                        publishPlaylistScanResult(result)
-                    }
-                }
+                showTracks(cached.tracks, savedFolders)
+                refreshPlaylists(forceRead = false, prevalidatedGrant = grant)
             }
         }
     }
 
-    private fun currentTracks(state: LibraryBrowserState = mutableState.value): List<LibraryTrack> {
-        if (state.allTracks === cachedAllTracks && state.includedFolderRoots == cachedIncludedFolders) {
-            return cachedFilteredTracks
-        }
-        val filtered = state.allTracks.filter { it.folderRoot in state.includedFolderRoots }
-        cachedAllTracks = state.allTracks
-        cachedIncludedFolders = state.includedFolderRoots
-        cachedFilteredTracks = filtered
-        return filtered
+    override fun onCleared() {
+        localRecipes.clearEvaluationCache()
+        super.onCleared()
     }
 
-    private fun updatePlaylistScan(scan: PlaylistLibraryScan) {
-        discoveredDocuments = scan.playlists.map(PlaylistSnapshot::document)
+    private fun currentTracks(state: LibraryBrowserState = mutableState.value): List<LibraryTrack> =
+        state.tracks
+
+    private fun updatePlaylistScan(
+        scan: PlaylistLibraryScan,
+        allDiscovered: List<PlaylistDocument>? = null,
+    ) {
+        if (allDiscovered != null) {
+            discoveredDocuments = allDiscovered
+        } else {
+            val scanByUri = scan.playlists.associateBy { it.document.uri }
+            val merged = discoveredDocuments.map { scanByUri[it.uri]?.document ?: it }
+            val existingUris = merged.mapTo(hashSetOf(), PlaylistDocument::uri)
+            discoveredDocuments = merged + scan.playlists.map(PlaylistSnapshot::document)
+                .filter { it.uri !in existingUris }
+        }
         mutableState.value = mutableState.value.copy(playlistScan = scan)
     }
 
-    private fun showTracks(tracks: List<LibraryTrack>) {
+    private fun showTracks(tracks: List<LibraryTrack>, savedFolders: Set<String>?) {
         val roots = tracks.map(LibraryTrack::folderRoot).distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
-        val included = (folderSettings.load() ?: roots.toSet()).intersect(roots.toSet())
+        val included = (savedFolders ?: roots.toSet()).intersect(roots.toSet())
         mutableState.value = mutableState.value.copy(
-            permissionRequired = false, loadingLibrary = false, allTracks = tracks,
-            availableFolderRoots = roots, includedFolderRoots = included, error = null,
+            permissionRequired = false,
+            loadingLibrary = false,
+            allTracks = tracks,
+            availableFolderRoots = roots,
+            includedFolderRoots = included,
+            error = null,
         )
     }
 
@@ -171,10 +157,12 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         libraryJob?.cancel()
         playlistsJob?.cancel()
         revalidateJob?.cancel()
-        snapshots.invalidate()
-        val generation = snapshots.generation
         mutableState.value = mutableState.value.copy(loadingLibrary = true, loadingPlaylists = false, error = null)
         libraryJob = viewModelScope.launch {
+            val generation = withContext(Dispatchers.IO) {
+                snapshots.invalidate()
+                snapshots.generation
+            }
             when (val result = library.loadAll()) {
                 MusicLibraryResult.PermissionRequired -> mutableState.value = mutableState.value.copy(
                     permissionRequired = true,
@@ -185,7 +173,8 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                     error = result.reason,
                 )
                 is MusicLibraryResult.Success -> {
-                    showTracks(result.tracks)
+                    val savedFolders = withContext(Dispatchers.IO) { folderSettings.load() }
+                    showTracks(result.tracks, savedFolders)
                     refreshPlaylists(forceRead = false)
                     persistSnapshot(generation)
                 }
@@ -199,9 +188,11 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
 
     fun acceptTreeGrant(treeUri: Uri, grantFlags: Int) {
         recoveryChecked = false
-        playlistScanner.clearCache()
         viewModelScope.launch {
-            val grant = withContext(Dispatchers.IO) { treeSettings.saveGrantedTree(treeUri, grantFlags) }
+            val grant = withContext(Dispatchers.IO) {
+                playlistScanner.clearCache()
+                treeSettings.saveGrantedTree(treeUri, grantFlags)
+            }
             mutableState.value = mutableState.value.copy(grant = grant)
             refreshPlaylists(forceRead = false, prevalidatedGrant = grant)
         }
@@ -210,8 +201,8 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     fun setFolderIncluded(folder: String, included: Boolean) {
         val current = mutableState.value.includedFolderRoots
         val updated = if (included) current + folder else current - folder
-        folderSettings.save(updated)
         mutableState.value = mutableState.value.copy(includedFolderRoots = updated)
+        viewModelScope.launch(Dispatchers.IO) { folderSettings.save(updated) }
         rescanLoadedPlaylists()
     }
 
@@ -232,7 +223,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             )
             val treeUri = (grant as? PlaylistTreeGrantState.Valid)?.treeUri
             if (treeUri == null) {
-                updatePlaylistScan(PlaylistLibraryScan(emptyList(), emptyList()))
+                updatePlaylistScan(PlaylistLibraryScan(emptyList(), emptyList()), emptyList())
                 mutableState.value = mutableState.value.copy(loadingPlaylists = false)
                 refreshLivePlaylists()
                 return@launch
@@ -240,17 +231,18 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             val libraryTracks = currentTracks()
             val result = withContext(Dispatchers.IO) {
                 treeService.discoverDirectChildren(treeUri).map { documents ->
-                    playlistScanner.scan(treeUri, documents, libraryTracks, forceRead = forceRead)
+                    documents to playlistScanner.scan(treeUri, documents, libraryTracks, forceRead = forceRead)
                 }
             }
             publishPlaylistScanResult(result)
         }
     }
 
-    private fun publishPlaylistScanResult(result: Result<PlaylistLibraryScan>) {
+    private fun publishPlaylistScanResult(result: Result<Pair<List<PlaylistDocument>, PlaylistLibraryScan>>) {
         result.fold(
-            onSuccess = { scan ->
-                discoveredDocuments = scan.playlists.map(PlaylistSnapshot::document)
+            onSuccess = { (allDocuments, scan) ->
+                // Preserve ALL discovered documents (including unparseable/corrupted ones) so recovery can open them.
+                discoveredDocuments = allDocuments
                 mutableState.value = mutableState.value.copy(
                     playlistScan = scan,
                     loadingPlaylists = false,
@@ -278,65 +270,13 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             }
     }
 
-    fun createPlaylist(name: String, tracks: List<LibraryTrack>, recipe: SavedPlaylistRecipe? = null) {
-        val paths = canonicalPaths(tracks, allowEmpty = true) ?: return
-        createPlaylistFromPaths(name, paths, recipe)
-    }
-
-    fun createRulePlaylist(name: String, match: RecipeMatch, rules: List<PlaylistRule>) {
-        val recipe = SavedPlaylistRecipe(name, match, rules)
-        val matching = evaluate(recipe) ?: return
-        val paths = canonicalPaths(matching, allowEmpty = true) ?: return
-        createPlaylistFromPaths(name, paths, recipe)
-    }
-
-    fun rerunRecipe(recipe: SavedPlaylistRecipe) {
-        val existing = mutableState.value.playlistScan.playlists.firstOrNull {
-            it.document.displayName.equals(recipe.playlistName, true) ||
-                it.document.displayName.substringBeforeLast('.').equals(recipe.playlistName, true)
-        } ?: run {
-            setError("The recipe's playlist no longer exists.")
+    fun createPlaylist(name: String, tracks: List<LibraryTrack>) {
+        if (mutableState.value.busy) {
+            setError("Another operation is in progress. Try again in a moment.")
             return
         }
-        val tracks = evaluate(recipe) ?: return
         val paths = canonicalPaths(tracks, allowEmpty = true) ?: return
-        mutableState.value = mutableState.value.copy(
-            mutation = BrowserMutationState.Working("Rerunning rules…"),
-        )
-        viewModelScope.launch {
-            val grant = requireWritableGrant() ?: return@launch
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val storage = documentStorage.open(grant.treeUri, existing.document)
-                    val before = storage.readExact()
-                    val expected = M3uWriterV1.write(paths.map(CanonicalAbsolutePrimaryPathPlan::generate))
-                    try {
-                        storage.overwriteExact(expected)
-                        check(storage.readExact().contentEquals(expected)) { "playlist-rerun-verification-failed" }
-                    } catch (failure: Throwable) {
-                        runCatching { storage.overwriteExact(before) }
-                        throw failure
-                    }
-                    val updatedDoc = runCatching { treeService.readDocument(existing.document.uri) }
-                        .getOrDefault(existing.document.copy(sizeBytes = null, lastModifiedMs = null))
-                    playlistScanner.recordVerifiedPlaylist(grant.treeUri, updatedDoc, paths)
-                    updatedDoc
-                }
-            }
-            result.fold(
-                onSuccess = { updatedDoc ->
-                    val patched = playlistScanner.linkSingle(updatedDoc, paths, currentTracks())
-                    replacePlaylistSnapshot(existing.document.uri, patched)
-                    mutableState.value = mutableState.value.copy(
-                        mutation = BrowserMutationState.Result("Rules rerun: ${tracks.size} songs written."),
-                    )
-                },
-                onFailure = {
-                    setError(it.message ?: "Could not rerun rules.")
-                    refreshPlaylists(forceRead = true)
-                },
-            )
-        }
+        createPlaylistFromPaths(name, paths)
     }
 
     fun applyMembership(
@@ -344,6 +284,10 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         playlists: List<PlaylistDocument>,
         tracks: List<LibraryTrack>,
     ) {
+        if (mutableState.value.busy) {
+            setError("Another operation is in progress. Try again in a moment.")
+            return
+        }
         val paths = canonicalPaths(tracks) ?: return
         val expectedByIdentity = expectedMembershipByIdentity(action, playlists, paths)
         mutableState.value = mutableState.value.copy(
@@ -391,27 +335,90 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         applyConfirmed(preview)
     }
 
+    fun retryRecovery() {
+        if (mutableState.value.busy) return
+        recoveryChecked = false
+        mutableState.value = mutableState.value.copy(
+            mutation = BrowserMutationState.Working("Checking interrupted playlist operations…"),
+            error = null,
+        )
+        viewModelScope.launch {
+            val outcomes = withContext(Dispatchers.IO) { coordinator.recover() }
+            refreshOperationJournalState()
+            val blocked = outcomes.firstOrNull { it.state == JournalState.RECOVERY_REQUIRED }
+            if (blocked != null) {
+                setError("Recovery is still required for operation ${blocked.operationId.take(8)}. Use Restore saved backup in Settings.")
+            } else {
+                recoveryChecked = true
+                mutableState.value = mutableState.value.copy(
+                    mutation = BrowserMutationState.Result("Playlist recovery check complete."),
+                )
+                refreshPlaylists(forceRead = true)
+            }
+        }
+    }
+
+    fun forceRestoreBlockedOperation(operationId: String) {
+        if (mutableState.value.busy) return
+        mutableState.value = mutableState.value.copy(
+            mutation = BrowserMutationState.Working("Restoring playlist backup…"),
+            error = null,
+        )
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) { coordinator.forceRestoreBackup(operationId) }
+            refreshOperationJournalState()
+            when (outcome) {
+                is OperationOutcome.Changed -> {
+                    recoveryChecked = true
+                    mutableState.value = mutableState.value.copy(
+                        mutation = BrowserMutationState.Result("Restored ${outcome.occurrencesChanged} playlist backup(s) and cleared recovery lock."),
+                    )
+                    refreshPlaylists(forceRead = true)
+                }
+                is OperationOutcome.RecoveryRequired -> {
+                    recoveryChecked = false
+                    setError("Could not verify backup restoration: ${outcome.reason}")
+                }
+                is OperationOutcome.FailedSafe -> setError("Restore skipped: ${outcome.reason}")
+                else -> setError("Could not restore backup.")
+            }
+        }
+    }
+
+    fun undoOperation(operationId: String) {
+        if (mutableState.value.busy) return
+        mutableState.value = mutableState.value.copy(
+            mutation = BrowserMutationState.Working("Undoing playlist edit…"),
+            error = null,
+        )
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) { coordinator.undo(operationId) }
+            refreshOperationJournalState()
+            val treeUri = (mutableState.value.grant as? PlaylistTreeGrantState.Valid)?.treeUri
+            handleBatchOutcome(treeUri, outcome, null)
+        }
+    }
+
     private fun renameFilePlaylist(document: PlaylistDocument, name: String) {
-        val preservedPaths = mutableState.value.playlistScan.playlists
-            .firstOrNull { it.document.uri == document.uri }
-            ?.entries?.map(PlaylistEntry::normalizedPath)
         mutateDocument(
             message = "Renaming playlist…",
             block = { grant ->
                 val renamed = treeService.renamePlaylist(grant.treeUri, document, name).getOrThrow()
                 localRecipes.renameSource(document.uri.toString(), renamed.uri.toString())
                 playlistScanner.evict(grant.treeUri, document.uri)
-                if (preservedPaths != null) {
-                    playlistScanner.recordVerifiedPlaylist(grant.treeUri, renamed, preservedPaths)
-                }
-                renamed
+                val rescanned = playlistScanner.scan(
+                    grant.treeUri,
+                    listOf(renamed),
+                    currentTracks(),
+                    forceRead = true,
+                    pruneMissing = false,
+                )
+                renamed to rescanned.playlists.singleOrNull()
             },
-            onSuccess = { renamed ->
-                recipes.onRename(document, renamed)
-                mutableState.value = mutableState.value.copy(recipes = recipes.load())
-                if (preservedPaths != null) {
-                    val updated = playlistScanner.linkSingle(renamed, preservedPaths, currentTracks())
-                    replacePlaylistSnapshot(document.uri, updated, resort = true)
+            onSuccess = { (renamed, freshSnapshot) ->
+                if (freshSnapshot != null) {
+                    discoveredDocuments = discoveredDocuments.map { if (it.uri == document.uri) renamed else it }
+                    replacePlaylistSnapshot(document.uri, freshSnapshot, resort = true)
                 } else {
                     refreshPlaylists(forceRead = true)
                 }
@@ -427,8 +434,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                 playlistScanner.evict(grant.treeUri, document.uri)
             },
             onSuccess = {
-                recipes.onDelete(document)
-                mutableState.value = mutableState.value.copy(recipes = recipes.load())
+                discoveredDocuments = discoveredDocuments.filterNot { it.uri == document.uri }
                 removePlaylistSnapshot(document.uri)
             },
         )
@@ -463,19 +469,24 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun refreshLivePlaylists() {
-        viewModelScope.launch {
+        livePlaylistsJob?.cancel()
+        livePlaylistsJob = viewModelScope.launch {
             val scan = mutableState.value.playlistScan
             val tracks = currentTracks()
             runCatching {
-                withContext(Dispatchers.Default) {
-                    val definitions = localRecipes.load()
-                    definitions to LocalPlaylistRecipes.evaluate(definitions, scan, tracks)
+                val definitions = withContext(Dispatchers.IO) { localRecipes.load() }
+                val live = withContext(Dispatchers.Default) {
+                    localRecipes.evaluate(definitions, scan, tracks)
                 }
+                definitions to live
             }.onSuccess { (definitions, live) ->
                 if (mutableState.value.playlistScan === scan) {
                     mutableState.value = mutableState.value.copy(localRecipes = definitions, livePlaylists = live)
                 }
-            }.onFailure { setError("Could not read local recipes. Saved definitions were kept: " + it.message) }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                setError("Could not read local recipes. Saved definitions were kept: " + it.message)
+            }
         }
     }
 
@@ -486,7 +497,10 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         existingId: String? = null,
         excludeDuplicates: Boolean = true,
     ) {
-        if (mutableState.value.busy) return
+        if (mutableState.value.busy) {
+            setError("Another operation is in progress. Wait a moment and try again.")
+            return
+        }
         val sources = NestedPlaylistRules.sources(rule)
         val tracks = currentTracks()
         mutableState.value = mutableState.value.copy(mutation = BrowserMutationState.Working("Checking playlist rules…"), error = null)
@@ -539,7 +553,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                     refreshLivePlaylists()
                 } else {
                     val paths = canonicalPaths(selected, allowEmpty = true)
-                    if (paths != null) createPlaylistFromPaths(name, paths, null)
+                    if (paths != null) createPlaylistFromPaths(name, paths)
                 }
             }.onFailure { setError(it.message ?: "Could not create playlist.") }
         }
@@ -557,7 +571,6 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
     private fun createPlaylistFromPaths(
         name: String,
         paths: List<String>,
-        recipe: SavedPlaylistRecipe?,
     ) {
         mutableState.value = mutableState.value.copy(
             mutation = BrowserMutationState.Working("Creating playlist…"),
@@ -566,6 +579,11 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             val grant = requireWritableGrant() ?: return@launch
             val result = withContext(Dispatchers.IO) {
+                if (coordinator.hasBlockingOperation()) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Resolve pending playlist recovery in Settings before creating playlists."),
+                    )
+                }
                 treeService.createPlaylist(
                     grant.treeUri,
                     name,
@@ -576,11 +594,6 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             }
             result.fold(
                 onSuccess = { created ->
-                    recipe?.let {
-                        val saved = it.copy(playlistName = created.displayName)
-                        recipes.save(saved)
-                        mutableState.value = mutableState.value.copy(recipes = recipes.load())
-                    }
                     val snapshot = playlistScanner.linkSingle(created, paths, currentTracks())
                     insertPlaylistSnapshot(snapshot)
                     mutableState.value = mutableState.value.copy(
@@ -612,14 +625,18 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         outcome: OperationOutcome,
         plan: BatchOperationPlan?,
     ) {
+        refreshOperationJournalState()
         val result = when (outcome) {
             is OperationOutcome.Changed -> BrowserMutationState.Result(
-                "Verified ${outcome.occurrencesChanged} playlist entry change(s).",
+                formatChangedSummary(outcome.occurrencesChanged, plan),
                 outcome.operationId,
             )
-            is OperationOutcome.Skipped -> BrowserMutationState.Result("No changes were needed.")
+            is OperationOutcome.Skipped -> BrowserMutationState.Result(formatSkippedSummary(plan))
             is OperationOutcome.FailedSafe -> BrowserMutationState.Error("Operation failed safely: ${outcome.reason}")
-            is OperationOutcome.RecoveryRequired -> BrowserMutationState.Error("Recovery required: ${outcome.reason}")
+            is OperationOutcome.RecoveryRequired -> {
+                recoveryChecked = false
+                BrowserMutationState.Error("Recovery required: ${outcome.reason}. Open Settings to restore.")
+            }
             is OperationOutcome.UndoRefused -> BrowserMutationState.Error("Operation refused: ${outcome.reason}")
         }
         when {
@@ -637,6 +654,30 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    private fun formatChangedSummary(occurrencesChanged: Int, plan: BatchOperationPlan?): String {
+        val base = "Verified $occurrencesChanged playlist entry change(s)."
+        if (plan == null) return base
+        val skipped = plan.targets.count { it is BatchTargetDecision.Skip }
+        val ineligible = plan.targets.filterIsInstance<BatchTargetDecision.Ineligible>()
+        val parts = mutableListOf(base)
+        if (skipped > 0) parts += "$skipped skipped (no change needed)."
+        if (ineligible.isNotEmpty()) {
+            val names = ineligible.joinToString(", ") { it.displayName }
+            parts += "${ineligible.size} ineligible (non-canonical): $names."
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fun formatSkippedSummary(plan: BatchOperationPlan?): String {
+        val ineligible = plan?.targets?.filterIsInstance<BatchTargetDecision.Ineligible>().orEmpty()
+        return if (ineligible.isNotEmpty()) {
+            val names = ineligible.joinToString(", ") { it.displayName }
+            "No eligible changes. ${ineligible.size} playlist(s) ineligible (non-canonical): $names."
+        } else {
+            "No changes were needed."
+        }
+    }
+
     private suspend fun patchChangedPlaylists(treeUri: Uri, plan: BatchOperationPlan) {
         val currentPlaylists = mutableState.value.playlistScan.playlists
         val changesByIdentity = plan.changes.associateBy(BatchTargetDecision.Change::documentIdentity)
@@ -645,8 +686,9 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         val updatedByUri = withContext(Dispatchers.IO) {
             buildMap<Uri, PlaylistSnapshot> {
                 currentPlaylists.forEach { snapshot ->
-                    val identity = PlaylistDocumentHandle.documentIdentity(snapshot.document.uri)
-                    val change = changesByIdentity[identity] ?: return@forEach
+                    val change = changesByIdentity.entries.firstOrNull { (identity, _) ->
+                        PlaylistDocumentHandle.matchesIdentity(snapshot.document.uri, identity)
+                    }?.value ?: return@forEach
                     val updatedPaths = extractCanonicalNormalizedPaths(change.expectedBytes)
                     val updatedDoc = runCatching { treeService.readDocument(snapshot.document.uri) }
                         .getOrDefault(snapshot.document.copy(sizeBytes = null, lastModifiedMs = null))
@@ -655,7 +697,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                 }
             }
         }
-        if (updatedByUri.size != changesByIdentity.size) {
+        if (updatedByUri.size != changesByIdentity.size || currentTracks() !== tracks) {
             refreshPlaylists(forceRead = true)
             return
         }
@@ -752,32 +794,13 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         plan: BatchOperationPlan,
         expectedByIdentity: Map<String, ExpectedTargetOutcome>,
     ): Boolean = plan.targets.any { decision ->
-        val expected = expectedByIdentity[decision.documentIdentity] ?: return@any false
+        val expected = expectedByIdentity[decision.documentIdentity] ?: return@any true
         when (decision) {
-            is BatchTargetDecision.Ineligible -> false
+            is BatchTargetDecision.Ineligible -> true
             is BatchTargetDecision.Skip -> expected.expectsChange
             is BatchTargetDecision.Change -> !expected.expectsChange ||
                 decision.originalOccurrenceIndexes.size != expected.originalOccurrences ||
                 decision.expectedOccurrenceCount != expected.expectedOccurrences
-        }
-    }
-
-    private fun evaluate(recipe: SavedPlaylistRecipe): List<LibraryTrack>? {
-        val state = mutableState.value
-        val tracks = currentTracks(state)
-        val memberships = state.playlistScan.playlists.associate {
-            it.document.uri.toString() to it.resolvedTrackIds
-        }
-        return when (val result = PlaylistRecipeEvaluatorV1.evaluate(
-            tracks.mapTo(linkedSetOf(), LibraryTrack::stableId),
-            memberships,
-            PlaylistRecipe(recipe.playlistName, recipe.match, recipe.rules),
-        )) {
-            is RecipeEvaluation.Success -> tracks.filter { it.stableId in result.trackIdentities }
-            is RecipeEvaluation.UnknownSources -> {
-                setError("A source playlist could not be read. Refresh playlists and try again.")
-                null
-            }
         }
     }
 
@@ -809,10 +832,21 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         block: suspend (PlaylistTreeGrantState.Valid) -> T,
         onSuccess: (T) -> Unit = {},
     ) {
+        if (mutableState.value.busy) {
+            setError("Another operation is in progress. Try again in a moment.")
+            return
+        }
         mutableState.value = mutableState.value.copy(mutation = BrowserMutationState.Working(message))
         viewModelScope.launch {
             val grant = requireWritableGrant() ?: return@launch
-            runCatching { withContext(Dispatchers.IO) { block(grant) } }.fold(
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    check(!coordinator.hasBlockingOperation()) {
+                        "Resolve pending playlist recovery in Settings before renaming or deleting playlists."
+                    }
+                    block(grant)
+                }
+            }.fold(
                 onSuccess = { result ->
                     onSuccess(result)
                     mutableState.value = mutableState.value.copy(
@@ -841,20 +875,41 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
         recoveryChecked = true
         viewModelScope.launch {
             val outcomes = withContext(Dispatchers.IO) { coordinator.recover() }
-            val blocked = outcomes.firstOrNull {
-                it.state == io.github.shmemcat.shmemplay.operations.JournalState.RECOVERY_REQUIRED
-            }
+            refreshOperationJournalState()
+            val blocked = outcomes.firstOrNull { it.state == JournalState.RECOVERY_REQUIRED }
             if (blocked != null) {
-                setError("Recovery is required for operation ${blocked.operationId.take(8)} before new writes.")
+                recoveryChecked = false
+                setError("Recovery is required for operation ${blocked.operationId.take(8)} before new writes. Open Settings to restore.")
             }
         }
     }
 
+    private suspend fun refreshOperationJournalState() {
+        val (blocking, recent) = withContext(Dispatchers.IO) {
+            runCatching {
+                val blockingOps = coordinator.blockingOperations()
+                val recentOps = coordinator.history()
+                    .filter { it.state == JournalState.SUCCEEDED && it.action != "UNDO" }
+                    .take(10)
+                blockingOps to recentOps
+            }.getOrDefault(emptyList<io.github.shmemcat.shmemplay.operations.MultiTargetJournalOperation>() to emptyList())
+        }
+        mutableState.value = mutableState.value.copy(
+            blockingOperations = blocking,
+            recentOperations = recent,
+        )
+    }
+
     private fun openDiscoveredStorage(documentIdentity: String) =
         (treeSettings.revalidate() as? PlaylistTreeGrantState.Valid)?.let { grant ->
-            discoveredDocuments
-                .firstOrNull { PlaylistDocumentHandle.documentIdentity(it.uri) == documentIdentity }
-                ?.let { documentStorage.open(grant.treeUri, it) }
+            val cached = discoveredDocuments.firstOrNull {
+                PlaylistDocumentHandle.matchesIdentity(it.uri, documentIdentity)
+            }
+            val matched = cached ?: treeService.discoverDirectChildren(grant.treeUri).getOrNull()?.let { fresh ->
+                discoveredDocuments = fresh
+                fresh.firstOrNull { PlaylistDocumentHandle.matchesIdentity(it.uri, documentIdentity) }
+            }
+            matched?.let { documentStorage.open(grant.treeUri, it) }
         } ?: error("playlist-document-not-discovered")
 
     private fun setError(message: String) {
@@ -865,64 +920,4 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             loadingPlaylists = false,
         )
     }
-}
-
-private class PlaylistRecipeStore(context: Context) {
-    private val preferences = context.getSharedPreferences("playlist-recipes-v1", Context.MODE_PRIVATE)
-
-    fun load(): List<SavedPlaylistRecipe> = preferences.getStringSet(KEY, emptySet()).orEmpty()
-        .mapNotNull(::decode)
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, SavedPlaylistRecipe::playlistName))
-
-    fun save(recipe: SavedPlaylistRecipe) {
-        val current = load().filterNot { it.playlistName.equals(recipe.playlistName, true) } + recipe
-        preferences.edit().putStringSet(KEY, current.mapTo(linkedSetOf(), ::encode)).apply()
-    }
-
-    fun onRename(before: PlaylistDocument, after: PlaylistDocument) {
-        val updated = load().map { recipe ->
-            recipe.copy(
-                playlistName = if (recipe.playlistName.equals(before.displayName, true)) {
-                    after.displayName
-                } else {
-                    recipe.playlistName
-                },
-                rules = recipe.rules.map { rule ->
-                    if (rule.playlistIdentity == before.uri.toString()) {
-                        rule.copy(playlistIdentity = after.uri.toString())
-                    } else {
-                        rule
-                    }
-                },
-            )
-        }
-        preferences.edit().putStringSet(KEY, updated.mapTo(linkedSetOf(), ::encode)).apply()
-    }
-
-    fun onDelete(document: PlaylistDocument) {
-        val updated = load().filterNot { it.playlistName.equals(document.displayName, true) }
-        preferences.edit().putStringSet(KEY, updated.mapTo(linkedSetOf(), ::encode)).apply()
-    }
-
-    private fun encode(recipe: SavedPlaylistRecipe): String = listOf(
-        Uri.encode(recipe.playlistName),
-        recipe.match.name,
-        recipe.rules.joinToString(",") {
-            "${Uri.encode(it.playlistIdentity)}:${if (it.mustBePresent) 1 else 0}"
-        },
-    ).joinToString("|")
-
-    private fun decode(value: String): SavedPlaylistRecipe? = runCatching {
-        val parts = value.split('|', limit = 3)
-        SavedPlaylistRecipe(
-            Uri.decode(parts[0]),
-            RecipeMatch.valueOf(parts[1]),
-            parts[2].split(',').filter(String::isNotBlank).map { encoded ->
-                val pair = encoded.split(':', limit = 2)
-                PlaylistRule(Uri.decode(pair[0]), pair[1] == "1")
-            },
-        )
-    }.getOrNull()
-
-    private companion object { const val KEY = "recipes" }
 }

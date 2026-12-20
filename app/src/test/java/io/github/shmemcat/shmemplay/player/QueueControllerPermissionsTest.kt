@@ -57,4 +57,16 @@ class QueueControllerPermissionsTest {
 
     @Test fun unverifiedAutoPackageCannotBypassPlaybackProtection() =
         checkCommands("com.google.android.projection.gearhead", verified = false, allowed = false)
+
+    @Test fun futurePropagatesErrorsInsteadOfCrashingScope() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val future = scope.future<String> { throw AssertionError("boom") }
+            val outcome = runCatching { future.get() }
+            assertTrue(outcome.isFailure)
+            assertTrue(outcome.exceptionOrNull()?.cause is AssertionError)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

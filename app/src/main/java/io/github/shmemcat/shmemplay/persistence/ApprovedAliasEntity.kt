@@ -35,7 +35,34 @@ data class ApprovedAliasEntity(
     val createdAtEpochMs: Long,
     @ColumnInfo(name = "last_validated_at_epoch_ms")
     val lastValidatedAtEpochMs: Long?,
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ApprovedAliasEntity) return false
+        return aliasId == other.aliasId &&
+            evidenceFingerprint.contentEquals(other.evidenceFingerprint) &&
+            targetVolumeName == other.targetVolumeName &&
+            targetMediaId == other.targetMediaId &&
+            targetDisplayName == other.targetDisplayName &&
+            targetSizeBytes == other.targetSizeBytes &&
+            targetDurationMs == other.targetDurationMs &&
+            createdAtEpochMs == other.createdAtEpochMs &&
+            lastValidatedAtEpochMs == other.lastValidatedAtEpochMs
+    }
+
+    override fun hashCode(): Int {
+        var result = aliasId.hashCode()
+        result = 31 * result + evidenceFingerprint.contentHashCode()
+        result = 31 * result + targetVolumeName.hashCode()
+        result = 31 * result + targetMediaId.hashCode()
+        result = 31 * result + targetDisplayName.hashCode()
+        result = 31 * result + (targetSizeBytes?.hashCode() ?: 0)
+        result = 31 * result + (targetDurationMs?.hashCode() ?: 0)
+        result = 31 * result + createdAtEpochMs.hashCode()
+        result = 31 * result + (lastValidatedAtEpochMs?.hashCode() ?: 0)
+        return result
+    }
+}
 
 @Dao
 interface ApprovedAliasDao {

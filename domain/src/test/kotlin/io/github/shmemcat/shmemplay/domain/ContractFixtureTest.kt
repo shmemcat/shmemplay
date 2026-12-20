@@ -9,6 +9,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import java.io.ByteArrayInputStream
+import java.security.MessageDigest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,10 +20,11 @@ class ContractFixtureTest {
     private val loader = FixtureLoader()
 
     @Test
-    fun `fixture index names every Phase 2 contract`() {
-        val ids = loader.json("manifest.json")["contracts"]!!.jsonArray.map {
-            it.jsonObject.string("id")
-        }
+    fun `fixture index names every Phase 2 contract and verifies manifest digests`() {
+        val manifest = loader.json("manifest.json")
+        assertEquals(2, manifest.int("fixtureManifestVersion"))
+        val contracts = manifest["contracts"]!!.jsonArray
+        val ids = contracts.map { it.jsonObject.string("id") }
         assertEquals(
             listOf(
                 "m3u-parser-v1",
@@ -34,6 +36,13 @@ class ContractFixtureTest {
             ),
             ids,
         )
+        contracts.forEach { element ->
+            val obj = element.jsonObject
+            val actualSha = MessageDigest.getInstance("SHA-256")
+                .digest(loader.bytes(obj.string("manifest")))
+                .joinToString("") { "%02x".format(it) }
+            assertEquals("SHA-256 mismatch for ${obj.string("manifest")}", obj.string("sha256"), actualSha)
+        }
     }
 
     @Test
@@ -265,8 +274,9 @@ class ContractFixtureTest {
     }
 
     @Test
-    fun `writer rejects invalid records and supports trailing newline option`() {
-        loader.json("writer/m3u-writer-v1.json")["rejections"]!!.jsonArray.forEach {
+    fun `writer rejects invalid records and prefixes and supports trailing newline option`() {
+        val writerManifest = loader.json("writer/m3u-writer-v1.json")
+        writerManifest["rejections"]!!.jsonArray.forEach {
             val value = it.jsonObject.string("path")
             var thrown = false
             try {
@@ -274,12 +284,44 @@ class ContractFixtureTest {
             } catch (_: IllegalArgumentException) {
                 thrown = true
             }
-            assertTrue(thrown)
+            assertTrue("Expected rejection for path=$value", thrown)
+        }
+        writerManifest["prefixRejections"]!!.jsonArray.forEach {
+            val prefix = it.jsonObject.string("prefix")
+            var thrown = false
+            try {
+                M3uWriterV1.write(listOf("Music/A.mp3"), prefix = prefix)
+            } catch (_: IllegalArgumentException) {
+                thrown = true
+            }
+            assertTrue("Expected rejection for prefix=$prefix", thrown)
         }
         assertArrayEquals(
             "Music/A.mp3".toByteArray(),
             M3uWriterV1.write(listOf("Music/A.mp3"), includeTrailingNewline = false),
         )
+    }
+
+    @Test
+    fun `checksum rejects empty or newline-containing entries and canonical plan rejects line breaks`() {
+        for (bad in listOf(listOf(""), listOf("Music/A.mp3\nMusic/B.mp3"))) {
+            var thrown = false
+            try {
+                SemanticChecksumV1.ofNormalizedPaths(bad)
+            } catch (_: IllegalArgumentException) {
+                thrown = true
+            }
+            assertTrue(thrown)
+        }
+        for (badPath in listOf("Music/a\nb.mp3", "Music/a\rb.mp3", "Music/a\u0000b.mp3")) {
+            var thrown = false
+            try {
+                CanonicalAbsolutePrimaryPathPlan.generate(badPath)
+            } catch (_: IllegalArgumentException) {
+                thrown = true
+            }
+            assertTrue(thrown)
+        }
     }
 
     @Test

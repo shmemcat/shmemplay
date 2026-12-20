@@ -18,6 +18,61 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+fun interface OperationClock {
+    fun nowEpochMillis(): Long
+}
+
+enum class FailurePoint {
+    BEFORE_JOURNAL,
+    AFTER_JOURNAL,
+    BEFORE_BACKUP,
+    AFTER_BACKUP,
+    BEFORE_WRITE_INTENT,
+    AFTER_WRITE_INTENT,
+    BEFORE_WRITE,
+    AFTER_WRITE,
+    BEFORE_REREAD,
+    AFTER_REREAD,
+    BEFORE_VERIFY,
+    AFTER_VERIFY,
+    BEFORE_ROLLBACK,
+    AFTER_ROLLBACK_INTENT,
+    BEFORE_RESTORE,
+    AFTER_RESTORE,
+    BEFORE_RESTORE_VERIFY,
+    AFTER_RESTORE_VERIFY,
+}
+
+fun interface FailureController {
+    fun hit(point: FailurePoint)
+
+    companion object {
+        val NONE = FailureController { }
+    }
+}
+
+class DeterministicFailureController(
+    private val failAt: FailurePoint?,
+    private val failure: () -> Throwable = { InjectedOperationFailure(checkNotNull(failAt)) },
+) : FailureController {
+    override fun hit(point: FailurePoint) {
+        if (point == failAt) throw failure()
+    }
+}
+
+class InjectedOperationFailure(val point: FailurePoint) :
+    RuntimeException("injected-${point.name.lowercase()}")
+
+sealed interface OperationOutcome {
+    data class Changed(val operationId: String, val occurrencesChanged: Int) : OperationOutcome
+    data class Skipped(val reason: String) : OperationOutcome
+    data class FailedSafe(val operationId: String?, val reason: String) : OperationOutcome
+    data class RecoveryRequired(val operationId: String, val reason: String) : OperationOutcome
+    data class UndoRefused(val reason: String) : OperationOutcome
+}
+
+enum class RecoveryClassification { ORIGINAL, EXPECTED, MISSING, UNKNOWN }
+
 fun interface PlaylistDocumentStorageResolver {
     fun open(documentIdentity: String): PlaylistDocumentStorage
 }
@@ -168,11 +223,17 @@ class MultiTargetOperationCoordinator(
                 OperationOutcome.FailedSafe(null, code(failure)),
             )
         }
-        val plan = ManyTrackBatchOperationPlannerV2.plan(
-            action,
-            canonicalNormalizedTrackPaths,
-            inputs,
-        )
+        val plan = try {
+            ManyTrackBatchOperationPlannerV2.plan(
+                action,
+                canonicalNormalizedTrackPaths,
+                inputs,
+            )
+        } catch (failure: Throwable) {
+            return@withLock DirectBatchResult.Completed(
+                OperationOutcome.FailedSafe(null, code(failure)),
+            )
+        }
         if (requiresReconfirmation(plan)) {
             val preview = BatchPreview(
                 plan,
@@ -228,10 +289,13 @@ class MultiTargetOperationCoordinator(
         if (original.state != JournalState.SUCCEEDED || original.action == "UNDO") {
             return@withLock OperationOutcome.UndoRefused("operation-not-undoable")
         }
+        val openedStorages = linkedMapOf<String, PlaylistDocumentStorage>()
+        val currentByIdentity = linkedMapOf<String, ByteArray>()
         val desired = mutableListOf<BatchTargetInput>()
         try {
             original.targets.forEach { target ->
-                val current = storageResolver.open(target.documentIdentity).readExact()
+                val storage = storageResolver.open(target.documentIdentity)
+                val current = storage.readExact()
                 if (ExactByteBackupRepository.sha256(current) != target.expectedByteSha256) {
                     return@withLock OperationOutcome.UndoRefused(
                         "concurrent-change-${target.targetOrder}",
@@ -242,6 +306,8 @@ class MultiTargetOperationCoordinator(
                     target.backupSha256
                         ?: return@withLock OperationOutcome.UndoRefused("backup-integrity-missing"),
                 )
+                openedStorages[target.documentIdentity] = storage
+                currentByIdentity[target.documentIdentity] = current
                 desired += BatchTargetInput(target.documentIdentity, target.displayName, backup)
             }
         } catch (failure: Throwable) {
@@ -251,33 +317,71 @@ class MultiTargetOperationCoordinator(
             BatchAction.REMOVE_ALL,
             original.targets.first().generatedPath,
             original.targets.mapIndexed { index, target ->
-                val current = storageResolver.open(target.documentIdentity).readExact()
+                val current = checkNotNull(currentByIdentity[target.documentIdentity])
                 BatchTargetDecision.Change(
                     target.documentIdentity,
                     target.displayName,
                     current,
                     desired[index].originalBytes,
                     target.generatedPath,
-                    emptyList(),
+                    List(target.expectedOccurrenceCount) { it },
                     target.originalOccurrenceCount,
                 )
             },
         )
-        execute(undoPlan, original.trackIdentityRedacted, original.approvalSource, operationId)
-            .also { outcome ->
-                if (outcome is OperationOutcome.Changed) {
-                    journal.updateOperation(
-                        operationId,
-                        JournalState.UNDONE,
-                        clock.nowEpochMillis(),
-                    )
-                }
-            }
+        execute(undoPlan, original.trackIdentityRedacted, original.approvalSource, operationId, openedStorages)
     }
 
     suspend fun recover(): List<MultiTargetRecoveryOutcome> = mutex.withLock {
-        journal.nonTerminal().map { recoverOne(it) }
+        val outcomes = journal.nonTerminal().map { recoverOne(it) }
+        pruneBackupsSafely()
+        outcomes
     }
+
+    /**
+     * Explicit user-confirmed recovery action when automatic recovery stopped at RECOVERY_REQUIRED
+     * (e.g., after a torn write left UNKNOWN bytes). Restores every possibly-written target from
+     * its verified exact-byte backup and verifies byte-for-byte restoration.
+     */
+    suspend fun forceRestoreBackup(operationId: String): OperationOutcome = mutex.withLock {
+        val operation = journal.get(operationId)
+            ?: return@withLock OperationOutcome.FailedSafe(null, "operation-not-found")
+        if (operation.state != JournalState.RECOVERY_REQUIRED) {
+            return@withLock OperationOutcome.FailedSafe(operationId, "operation-not-awaiting-recovery")
+        }
+        val toRestore = operation.targets.filter { it.state in POSSIBLY_WRITTEN_STATES }
+            .ifEmpty { operation.targets }
+        if (toRestore.any { it.backupName == null || it.backupSha256 == null }) {
+            return@withLock OperationOutcome.RecoveryRequired(operationId, "backup-missing")
+        }
+        try {
+            toRestore.asReversed().forEach { target ->
+                val original = backups.readVerified(
+                    checkNotNull(target.backupName),
+                    checkNotNull(target.backupSha256),
+                )
+                val storage = storageResolver.open(target.documentIdentity)
+                storage.overwriteExact(original)
+                check(storage.readExact().contentEquals(original)) { "restoration-byte-mismatch" }
+                journal.updateTarget(operationId, target.targetOrder, JournalState.ROLLED_BACK)
+            }
+            journal.updateOperation(operationId, JournalState.ROLLED_BACK, clock.nowEpochMillis())
+            pruneBackupsSafely()
+            OperationOutcome.Changed(operationId, toRestore.size)
+        } catch (failure: Throwable) {
+            journal.updateOperation(
+                operationId,
+                JournalState.RECOVERY_REQUIRED,
+                clock.nowEpochMillis(),
+                "restore-${code(failure)}",
+            )
+            OperationOutcome.RecoveryRequired(operationId, code(failure))
+        }
+    }
+
+    suspend fun hasBlockingOperation(): Boolean = journal.hasBlockingOperation()
+
+    suspend fun blockingOperations(): List<MultiTargetJournalOperation> = journal.nonTerminal()
 
     suspend fun history(): List<MultiTargetJournalOperation> = journal.history()
 
@@ -360,7 +464,12 @@ class MultiTargetOperationCoordinator(
                 failures.hit(FailurePoint.AFTER_VERIFY)
                 journal.updateTarget(id, order, JournalState.SUCCEEDED)
             }
-            journal.updateOperation(id, JournalState.SUCCEEDED, clock.nowEpochMillis())
+            if (undoOf != null) {
+                journal.completeUndo(id, undoOf, clock.nowEpochMillis())
+            } else {
+                journal.updateOperation(id, JournalState.SUCCEEDED, clock.nowEpochMillis())
+            }
+            pruneBackupsSafely()
             return OperationOutcome.Changed(
                 id,
                 changes.sumOf {
@@ -368,30 +477,32 @@ class MultiTargetOperationCoordinator(
                 },
             )
         } catch (failure: Throwable) {
-            return withContext(NonCancellable) { compensate(id, failure) }
+            return withContext(NonCancellable) {
+                compensate(id, failure).also { pruneBackupsSafely() }
+            }
         }
     }
 
     private suspend fun compensate(id: String, failure: Throwable): OperationOutcome {
         val current = journal.get(id)
             ?: return OperationOutcome.FailedSafe(null, code(failure))
-        val backedUp = current.targets.filter { it.backupName != null && it.backupSha256 != null }
-        if (backedUp.size != current.targets.size) {
-            val possiblyWritten = current.targets.any {
-                it.state in setOf(JournalState.WRITE_INTENT, JournalState.WRITTEN, JournalState.VERIFYING)
+        val possiblyWritten = current.targets.filter { it.state in POSSIBLY_WRITTEN_STATES }
+        if (possiblyWritten.isEmpty()) {
+            current.targets.forEach { target ->
+                journal.updateTarget(id, target.targetOrder, JournalState.FAILED_SAFE, errorCode = code(failure))
             }
-            val state = if (possiblyWritten) JournalState.RECOVERY_REQUIRED else JournalState.FAILED_SAFE
-            journal.updateOperation(id, state, clock.nowEpochMillis(), code(failure))
-            return if (state == JournalState.RECOVERY_REQUIRED) {
-                OperationOutcome.RecoveryRequired(id, code(failure))
-            } else {
-                OperationOutcome.FailedSafe(id, code(failure))
-            }
+            journal.updateOperation(id, JournalState.FAILED_SAFE, clock.nowEpochMillis(), code(failure))
+            return OperationOutcome.FailedSafe(id, code(failure))
+        }
+        val missingBackup = possiblyWritten.any { it.backupName == null || it.backupSha256 == null }
+        if (missingBackup) {
+            journal.updateOperation(id, JournalState.RECOVERY_REQUIRED, clock.nowEpochMillis(), code(failure))
+            return OperationOutcome.RecoveryRequired(id, code(failure))
         }
         return try {
             failures.hit(FailurePoint.BEFORE_ROLLBACK)
             journal.updateOperation(id, JournalState.ROLLBACK_INTENT, clock.nowEpochMillis(), code(failure))
-            backedUp.asReversed().forEach { target ->
+            possiblyWritten.asReversed().forEach { target ->
                 journal.updateTarget(id, target.targetOrder, JournalState.ROLLBACK_INTENT)
                 val original = backups.readVerified(
                     checkNotNull(target.backupName),
@@ -423,6 +534,19 @@ class MultiTargetOperationCoordinator(
     private suspend fun recoverOne(
         operation: MultiTargetJournalOperation,
     ): MultiTargetRecoveryOutcome {
+        val anyPossiblyWritten = operation.state !in setOf(JournalState.PENDING, JournalState.BACKED_UP) ||
+            operation.targets.any { it.state in POSSIBLY_WRITTEN_STATES }
+        if (!anyPossiblyWritten) {
+            operation.targets.forEach { target ->
+                journal.updateTarget(operation.operationId, target.targetOrder, JournalState.FAILED_SAFE)
+            }
+            journal.updateOperation(operation.operationId, JournalState.FAILED_SAFE, clock.nowEpochMillis())
+            return MultiTargetRecoveryOutcome(
+                operation.operationId,
+                JournalState.FAILED_SAFE,
+                operation.targets.map { RecoveryClassification.ORIGINAL },
+            )
+        }
         val classifications = operation.targets.map { target ->
             val bytes = runCatching {
                 storageResolver.open(target.documentIdentity).readExact()
@@ -438,6 +562,9 @@ class MultiTargetOperationCoordinator(
         }
         val allExpected = classifications.all { it == RecoveryClassification.EXPECTED }
         val allOriginal = classifications.all { it == RecoveryClassification.ORIGINAL }
+        val hasMissingOrUnknown = classifications.any {
+            it == RecoveryClassification.MISSING || it == RecoveryClassification.UNKNOWN
+        }
         val state = try {
             when {
                 allExpected -> {
@@ -460,20 +587,33 @@ class MultiTargetOperationCoordinator(
                     }
                     JournalState.SUCCEEDED
                 }
-                allOriginal -> JournalState.ROLLED_BACK
-                RecoveryClassification.MISSING in classifications -> JournalState.RECOVERY_REQUIRED
+                allOriginal -> {
+                    operation.targets.forEach { target ->
+                        journal.updateTarget(
+                            operation.operationId,
+                            target.targetOrder,
+                            JournalState.ROLLED_BACK,
+                        )
+                    }
+                    JournalState.ROLLED_BACK
+                }
+                hasMissingOrUnknown -> JournalState.RECOVERY_REQUIRED
                 else -> {
-                    operation.targets.asReversed().forEach { target ->
-                        val original = backups.readVerified(
-                            checkNotNull(target.backupName),
-                            checkNotNull(target.backupSha256),
-                        )
-                        storageResolver.open(target.documentIdentity).overwriteExact(original)
-                        check(
-                            storageResolver.open(target.documentIdentity)
-                                .readExact()
-                                .contentEquals(original),
-                        )
+                    // Partial clean batch: every target is either EXPECTED or ORIGINAL; restore only EXPECTED targets.
+                    operation.targets.indices.reversed().forEach { index ->
+                        val target = operation.targets[index]
+                        if (classifications[index] == RecoveryClassification.EXPECTED) {
+                            val original = backups.readVerified(
+                                checkNotNull(target.backupName),
+                                checkNotNull(target.backupSha256),
+                            )
+                            storageResolver.open(target.documentIdentity).overwriteExact(original)
+                            check(
+                                storageResolver.open(target.documentIdentity)
+                                    .readExact()
+                                    .contentEquals(original),
+                            )
+                        }
                         journal.updateTarget(
                             operation.operationId,
                             target.targetOrder,
@@ -486,8 +626,38 @@ class MultiTargetOperationCoordinator(
         } catch (_: Throwable) {
             JournalState.RECOVERY_REQUIRED
         }
-        journal.updateOperation(operation.operationId, state, clock.nowEpochMillis())
+        if (state == JournalState.SUCCEEDED && operation.undoOfOperationId != null) {
+            journal.completeUndo(operation.operationId, operation.undoOfOperationId, clock.nowEpochMillis())
+        } else {
+            journal.updateOperation(operation.operationId, state, clock.nowEpochMillis())
+        }
         return MultiTargetRecoveryOutcome(operation.operationId, state, classifications)
+    }
+
+    private suspend fun pruneBackupsSafely() {
+        runCatching {
+            val all = journal.history()
+            val protected = hashSetOf<String>()
+            var retainedSucceeded = 0
+            for (op in all) {
+                val keep = when (op.state) {
+                    JournalState.SUCCEEDED -> {
+                        if (op.action != "UNDO" && retainedSucceeded < MAX_RETAINED_BACKUP_OPERATIONS) {
+                            retainedSucceeded++
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    JournalState.SKIPPED, JournalState.ROLLED_BACK, JournalState.FAILED_SAFE, JournalState.UNDONE -> false
+                    else -> true // Always retain backups for non-terminal and RECOVERY_REQUIRED operations.
+                }
+                if (keep) {
+                    op.targets.mapNotNullTo(protected) { it.backupName }
+                }
+            }
+            backups.pruneExcept(protected)
+        }
     }
 
     private fun materialSignature(plan: BatchOperationPlan): List<String> = plan.targets.map {
@@ -521,4 +691,15 @@ class MultiTargetOperationCoordinator(
 
     private fun code(failure: Throwable): String =
         failure.message?.take(80) ?: failure.javaClass.simpleName
+
+    private companion object {
+        const val MAX_RETAINED_BACKUP_OPERATIONS = 20
+        val POSSIBLY_WRITTEN_STATES = setOf(
+            JournalState.WRITE_INTENT,
+            JournalState.WRITTEN,
+            JournalState.VERIFYING,
+            JournalState.SUCCEEDED,
+            JournalState.ROLLBACK_INTENT,
+        )
+    }
 }

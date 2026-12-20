@@ -42,13 +42,25 @@ object Artists {
         val names = mutableListOf<String>()
         var start = 0
         var closing: Char? = null
+        fun stripClosing(segment: String, closingChar: Char?): String {
+            val trimmed = segment.trim()
+            return if (closingChar != null && trimmed.endsWith(closingChar)) trimmed.dropLast(1).trimEnd() else trimmed
+        }
         featured.findAll(text).forEach { match ->
-            names += text.substring(start, match.range.first).trim().let { if (closing != null && it.endsWith(closing!!)) it.dropLast(1) else it }
+            val part = text.substring(start, match.range.first)
+            val splitParts = part.split(spacedSlash)
+            splitParts.forEachIndexed { idx, piece ->
+                names += if (idx == 0) stripClosing(piece, closing) else piece.trim()
+            }
             closing = when { '(' in match.value -> ')'; '[' in match.value -> ']'; else -> null }
             start = match.range.last + 1
         }
-        names += text.substring(start).trim().let { if (closing != null && it.endsWith(closing!!)) it.dropLast(1) else it }
-        return names.flatMap { split(it.replace(spacedSlash, ";")) }
+        val tail = text.substring(start)
+        val tailParts = tail.split(spacedSlash)
+        tailParts.forEachIndexed { idx, piece ->
+            names += if (idx == 0) stripClosing(piece, closing) else piece.trim()
+        }
+        return names.flatMap { split(it) }
     }
 
     private val featured = Regex("\\s+(?:[\\[(]\\s*)?(?:feat(?:uring)?\\.?|ft\\.?)\\s+", RegexOption.IGNORE_CASE)
@@ -104,15 +116,17 @@ object AudioTextTags {
             data.readFully(header)
             remaining -= header.size
             if (header[0] == 0.toByte()) break
-            val id = String(header, 0, if (version == 2) 3 else 4, Charsets.US_ASCII)
+            val idLength = if (version == 2) 3 else 4
+            val id = String(header, 0, idLength, Charsets.US_ASCII)
             if (version == 4 && id.startsWith("3DI")) break // Optional tag footer.
-            require(id.matches(Regex("[A-Z0-9]{3,4}")))
+            require(id.all { it.code in 0x20..0x7E })
             val length = when (version) {
                 2 -> number(header, 3, 3)
                 3 -> number(header, 4, 4)
                 else -> sync(header, 4)
             }
-            require(length > 0 && length <= remaining)
+            require(length >= 0 && length <= remaining)
+            if (length == 0) continue
             if (id in setOf("TCON", "TCO", "TPE1", "TP1")) {
                 val format = if (version == 2) 0 else header[9].toInt() and 255
                 val unsupported = if (version == 3) format and 0xc0 else format and 0x0c

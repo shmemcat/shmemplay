@@ -121,7 +121,14 @@ class ListeningSessionTracker(
         if (manualNext) {
             val isShortInterludePastHalf =
                 track.durationMs in 1L..earlySkipThresholdMs && clampedPos >= track.durationMs / 2L
-            if (transitioned && !playRecorded && clampedPos <= earlySkipThresholdMs && !isShortInterludePastHalf) {
+            if (
+                transitioned &&
+                playing &&
+                !playRecorded &&
+                clampedPos <= earlySkipThresholdMs &&
+                listenedMs <= earlySkipThresholdMs &&
+                !isShortInterludePastHalf
+            ) {
                 recordedSkip = track
             }
         } else {

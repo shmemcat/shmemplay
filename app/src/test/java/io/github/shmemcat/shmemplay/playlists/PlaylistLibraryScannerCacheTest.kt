@@ -31,6 +31,7 @@ class PlaylistLibraryScannerCacheTest {
         val dir = Files.createTempDirectory("playlist-cache-store").toFile()
         val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getFilesDir() = dir
+            override fun getNoBackupFilesDir() = dir
         }
         try {
             val store = PlaylistSnapshotCacheStore(context)
@@ -93,6 +94,7 @@ class PlaylistLibraryScannerCacheTest {
         ShadowContentResolver.registerProviderInternal(authority, provider)
         val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getFilesDir() = dir
+            override fun getNoBackupFilesDir() = dir
         }
         try {
             val treeUri = Uri.parse("content://$authority/tree/playlists")

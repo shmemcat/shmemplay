@@ -44,7 +44,7 @@ object Mp3Tags {
             require(body[offset+8]==0.toByte() && body[offset+9]==0.toByte()) { "This file uses protected or encoded ID3 frames; editing is unavailable." }
             frames.add(Frame(id,body.copyOfRange(offset,offset+10+length)));offset+=10+length
         }
-        require(body.drop(offset).all {it==0.toByte()}) {"Invalid ID3 padding"}
+        require((offset until body.size).all { body[it] == 0.toByte() }) {"Invalid ID3 padding"}
         return Tag(version,frames,size.toLong()+10,size)
     }
     fun rewrite(original: File, destination: File, changes: Map<String,String>) {

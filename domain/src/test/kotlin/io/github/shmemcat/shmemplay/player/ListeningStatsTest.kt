@@ -65,6 +65,30 @@ class ListeningStatsTest {
     }
 
     @Test
+    fun manualNextWhilePausedDoesNotCountAsSkip() {
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", songA, 0L, playing = false)
+        val outcome = tracker.onAdvance("q1", songA, 0L, playing = false, manualNext = true, transitioned = true)
+        assertNull(outcome.recordedSkip)
+    }
+
+    @Test
+    fun seekingBackToStartAfterExtendedListeningDoesNotCountAsEarlySkip() {
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", songA, 0L, playing = true)
+        var pos = 0L
+        // Listen for 30s (below 65% play threshold, well above 10s skip threshold).
+        repeat(30) {
+            pos += 1_000L
+            assertNull(tracker.observe("q1", songA, pos, playing = true))
+        }
+        // Seek back to 3s and hit Next.
+        tracker.observe("q1", songA, 3_000L, playing = true)
+        val outcome = tracker.onAdvance("q1", songA, 4_000L, playing = true, manualNext = true, transitioned = true)
+        assertNull(outcome.recordedSkip)
+    }
+
+    @Test
     fun shortInterludePastHalfwayIsNotCountedAsEarlySkip() {
         val interlude = songA.copy(id = "external_primary:9", durationMs = 8_000L)
         val tracker = ListeningSessionTracker()

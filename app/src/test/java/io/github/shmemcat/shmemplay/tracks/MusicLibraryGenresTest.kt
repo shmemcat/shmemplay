@@ -58,4 +58,28 @@ class MusicLibraryGenresTest {
         assertEquals(listOf("Main", "Guest"), tracks[1].artists)
         assertEquals(listOf("Tyler, the Creator"), tracks[2].artists)
     }
+
+    @Test fun api28RemovableSdCardPathDoesNotProducePrimaryCanonicalPlaylistPath() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.READ_EXTERNAL_STORAGE)
+        ShadowContentResolver.registerProviderInternal("media", object : ContentProvider() {
+            override fun onCreate() = true
+            override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): MatrixCursor {
+                if (uri.path!!.endsWith("/genres")) return MatrixCursor(arrayOf("_id", "name"))
+                return MatrixCursor(arrayOf("_id", "_display_name", "_data", "title", "artist", "album", "duration", "album_id")).apply {
+                    addRow(arrayOf<Any>(1L, "internal.mp3", "/storage/emulated/0/Music/internal.mp3", "Internal", "Artist", "Album", 60000L, 1L))
+                    addRow(arrayOf<Any>(2L, "sd.mp3", "/storage/1234-5678/Music/sd.mp3", "SD Card", "Artist", "Album", 60000L, 1L))
+                }
+            }
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, args: Array<out String>?) = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
+        })
+        val tracks = (MediaStoreMusicLibraryRepository(app).loadAll() as MusicLibraryResult.Success).tracks
+        val internal = tracks.single { it.title == "Internal" }
+        val sdCard = tracks.single { it.title == "SD Card" }
+        assertEquals("Music/internal.mp3", internal.canonicalPlaylistPath)
+        assertNull(sdCard.canonicalPlaylistPath)
+    }
 }

@@ -70,7 +70,7 @@ object M3uParserV1 {
         limits: ParserLimits = ParserLimits(),
         preserveExtendedInfo: Boolean = true,
     ): ParseResult {
-        if (displayName.isBlank()) return ParseResult.Failure(ParseError.MissingDisplayName)
+        if (displayName.isAsciiBlank()) return ParseResult.Failure(ParseError.MissingDisplayName)
         val bytes = try {
             val output = ByteArrayOutputStream(minOf(limits.maxBytes, 16 * 1024))
             val buffer = ByteArray(8 * 1024)
@@ -108,7 +108,7 @@ object M3uParserV1 {
                     ParseError.LimitExceeded(ParseLimit.LINE_CHARACTERS, limits.maxLineCharacters),
                 )
             }
-            val source = raw.trim()
+            val source = raw.trimAscii()
             if (source.isEmpty()) continue
             if (source.startsWith("#EXTINF:", ignoreCase = true)) {
                 pendingExtInf = parseExtInf(source.substring(8))
@@ -158,7 +158,7 @@ object M3uParserV1 {
         val comma = value.indexOf(',')
         val durationText = if (comma >= 0) value.substring(0, comma) else value
         val title = if (comma >= 0) value.substring(comma + 1).takeIf(String::isNotEmpty) else null
-        return ExtInf(durationText.toIntOrNull(), title)
+        return ExtInf(durationText.trimAscii().toIntOrNull(), title)
     }
 
     private sealed interface DecodeResult {
@@ -184,12 +184,31 @@ object M3uParserV1 {
             val decoder = charset.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-            DecodeResult.Success(
-                decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.size - offset)).toString(),
-            )
+            val decoded = decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.size - offset)).toString()
+            if (hasUnpairedSurrogate(decoded)) {
+                DecodeResult.Failure(label)
+            } else {
+                DecodeResult.Success(decoded)
+            }
         } catch (_: CharacterCodingException) {
             DecodeResult.Failure(label)
         }
+    }
+
+    private fun hasUnpairedSurrogate(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (ch.isHighSurrogate()) {
+                if (i + 1 >= text.length || !text[i + 1].isLowSurrogate()) return true
+                i += 2
+            } else if (ch.isLowSurrogate()) {
+                return true
+            } else {
+                i++
+            }
+        }
+        return false
     }
 
     private fun ByteArray.startsWith(vararg expected: Int): Boolean =

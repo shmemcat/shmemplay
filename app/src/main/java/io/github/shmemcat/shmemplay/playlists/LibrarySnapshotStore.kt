@@ -1,8 +1,8 @@
 package io.github.shmemcat.shmemplay.playlists
 
 import android.content.Context
-import android.net.Uri
 import android.util.AtomicFile
+import androidx.core.net.toUri
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import io.github.shmemcat.shmemplay.tracks.MediaStoreIdentity
 import java.io.DataInputStream
@@ -16,34 +16,38 @@ internal data class LibrarySnapshot(
 )
 
 internal class LibrarySnapshotStore(context: Context) {
-    private val file = AtomicFile(File(context.filesDir, "library-snapshot-v1.bin"))
+    private val file = AtomicFile(File(context.noBackupFilesDir, CACHE_FILE_NAME))
+    private val legacyFile = AtomicFile(File(context.filesDir, CACHE_FILE_NAME))
     val generation: Long get() = synchronized(lock) { revision }
 
     fun invalidate() = synchronized(lock) {
         revision++
         file.delete()
+        if (legacyFile.baseFile != file.baseFile) legacyFile.delete()
     }
 
     fun load(): LibrarySnapshot? = synchronized(lock) {
-        runCatching {
-            file.openRead().use { stream ->
-                val input = DataInputStream(stream.buffered(64 * 1024))
-                require(input.readInt() == 0x53484C31 && input.readInt() == 4)
-                val tracks = List(input.count(1_000_000)) {
-                    LibraryTrack(
-                        MediaStoreIdentity(input.readUTF(), input.readLong()), Uri.parse(input.readUTF()),
-                        input.readUTF(), input.optional(), input.readUTF(), input.readUTF(),
-                        input.readUTF(), input.readUTF(), input.readLong(),
-                        if (input.readBoolean()) input.readLong() else null,
-                        if (input.readBoolean()) input.readInt() else null,
-                        if (input.readBoolean()) input.readInt() else null,
-                    )
-                }
-                require(input.read() == -1)
-                LibrarySnapshot(tracks)
-            }
-        }.getOrNull() // Missing, truncated, and old caches are rebuilt from the library.
+        readAtomic(file) ?: if (legacyFile.baseFile != file.baseFile) readAtomic(legacyFile) else null
     }
+
+    private fun readAtomic(target: AtomicFile): LibrarySnapshot? = runCatching {
+        target.openRead().use { stream ->
+            val input = DataInputStream(stream.buffered(64 * 1024))
+            require(input.readInt() == 0x53484C31 && input.readInt() == 4)
+            val tracks = List(input.count(1_000_000)) {
+                LibraryTrack(
+                    MediaStoreIdentity(input.readUTF(), input.readLong()), input.readUTF().toUri(),
+                    input.readUTF(), input.optional(), input.readUTF(), input.readUTF(),
+                    input.readUTF(), input.readUTF(), input.readLong(),
+                    if (input.readBoolean()) input.readLong() else null,
+                    if (input.readBoolean()) input.readInt() else null,
+                    if (input.readBoolean()) input.readInt() else null,
+                )
+            }
+            require(input.read() == -1)
+            LibrarySnapshot(tracks)
+        }
+    }.getOrNull() // Missing, truncated, and old caches are rebuilt from the library.
 
     /** An edit or a newer scan must not be overwritten by an older scan finishing its disk write. */
     fun save(snapshot: LibrarySnapshot, expectedGeneration: Long) = synchronized(lock) {
@@ -63,6 +67,7 @@ internal class LibrarySnapshotStore(context: Context) {
             }
             out.flush()
             file.finishWrite(stream)
+            if (legacyFile.baseFile != file.baseFile) legacyFile.delete()
         } catch (failure: Throwable) {
             file.failWrite(stream)
             throw failure
@@ -74,6 +79,7 @@ internal class LibrarySnapshotStore(context: Context) {
     private fun DataOutputStream.optional(value: String?) { writeBoolean(value != null); value?.let(::writeUTF) }
 
     companion object {
+        private const val CACHE_FILE_NAME = "library-snapshot-v1.bin"
         private val lock = Any()
         private var revision = 0L
 

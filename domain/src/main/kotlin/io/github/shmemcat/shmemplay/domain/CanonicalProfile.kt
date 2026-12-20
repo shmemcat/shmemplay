@@ -74,7 +74,7 @@ object CanonicalGoneMadProfileV1 {
         rawRecords.forEachIndexed { index, rawValue ->
             val value = rawValue.removeSuffix("\r")
             when {
-                value.isBlank() -> reasons += CanonicalIneligibility.BlankRecord(index + 1)
+                value.isAsciiBlank() -> reasons += CanonicalIneligibility.BlankRecord(index + 1)
                 value.startsWith('#') ->
                     reasons += CanonicalIneligibility.NonPathRecord(index + 1)
                 !isCanonicalAbsolutePrimaryPath(value) ->
@@ -92,11 +92,11 @@ object CanonicalGoneMadProfileV1 {
     }
 
     private fun isCanonicalAbsolutePrimaryPath(value: String): Boolean {
-        if (!value.startsWith(PRIMARY_STORAGE_ROOT) || value != value.trim() || '\\' in value) {
+        if (!value.startsWith(PRIMARY_STORAGE_ROOT) || value != value.trimAscii() || '\\' in value || '\u0000' in value) {
             return false
         }
         val relative = value.substring(PRIMARY_STORAGE_ROOT.length)
-        return relative.isNotBlank() &&
+        return !relative.isAsciiBlank() &&
             PhonePathV1.normalize(value) == relative &&
             relative.split('/').none { it.isEmpty() || it == "." || it == ".." }
     }

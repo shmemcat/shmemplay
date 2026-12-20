@@ -1,15 +1,8 @@
 package io.github.shmemcat.shmemplay.playlists
 
-import io.github.shmemcat.shmemplay.domain.PlaylistRule
-import io.github.shmemcat.shmemplay.domain.RecipeMatch
 import io.github.shmemcat.shmemplay.operations.BatchPreview
+import io.github.shmemcat.shmemplay.operations.MultiTargetJournalOperation
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
-
-data class SavedPlaylistRecipe(
-    val playlistName: String,
-    val match: RecipeMatch,
-    val rules: List<PlaylistRule>,
-)
 
 sealed interface BrowserMutationState {
     data object Idle : BrowserMutationState
@@ -28,15 +21,19 @@ data class LibraryBrowserState(
     val includedFolderRoots: Set<String> = emptySet(),
     val grant: PlaylistTreeGrantState = PlaylistTreeGrantState.NotConfigured,
     val playlistScan: PlaylistLibraryScan = PlaylistLibraryScan(emptyList(), emptyList()),
-    val recipes: List<SavedPlaylistRecipe> = emptyList(),
     val localRecipes: List<LocalPlaylistRecipe> = emptyList(),
     val livePlaylists: List<PlaylistSnapshot> = emptyList(),
+    val blockingOperations: List<MultiTargetJournalOperation> = emptyList(),
+    val recentOperations: List<MultiTargetJournalOperation> = emptyList(),
     val mutation: BrowserMutationState = BrowserMutationState.Idle,
     val error: String? = null,
 ) {
-    val browserPlaylists: List<PlaylistSnapshot> get() = playlistScan.playlists + livePlaylists
-    val tracks: List<LibraryTrack>
-        get() = allTracks.filter { it.folderRoot in includedFolderRoots }
+    val browserPlaylists: List<PlaylistSnapshot> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        playlistScan.playlists + livePlaylists
+    }
+    val tracks: List<LibraryTrack> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        allTracks.filter { it.folderRoot in includedFolderRoots }
+    }
     val busy: Boolean get() = loadingLibrary || loadingPlaylists || mutation is BrowserMutationState.Working
 }
 

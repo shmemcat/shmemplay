@@ -1,5 +1,7 @@
 package io.github.shmemcat.shmemplay.domain
 
+import java.util.Locale
+
 /**
  * Membership edits preserve playlist order and intentional duplicates. Adding an existing
  * member is a no-op; removing membership must remove every occurrence.
@@ -23,7 +25,7 @@ object ManyTrackBatchOperationPlannerV2 {
         require(normalizedPaths.isNotEmpty()) { "no-track-paths" }
 
         val generatedPaths = normalizedPaths.map(CanonicalAbsolutePrimaryPathPlan::generate)
-        val generatedKeys = normalizedPaths.map(String::lowercase)
+        val generatedKeys = normalizedPaths.map { it.lowercase(Locale.ROOT) }
         val selectedKeys = generatedKeys.toCollection(linkedSetOf())
         val operationLabel = if (generatedPaths.size == 1) {
             generatedPaths.single()
@@ -40,7 +42,7 @@ object ManyTrackBatchOperationPlannerV2 {
                 )
             } else {
                 // CanonicalGoneMadProfileV1 already proved every path is PRIMARY_STORAGE_ROOT + canonical relative path.
-                val entryKeys = profile.paths.map { it.substring(PRIMARY_STORAGE_ROOT.length).lowercase() }
+                val entryKeys = profile.paths.map { it.substring(PRIMARY_STORAGE_ROOT.length).lowercase(Locale.ROOT) }
                 val originalIndexes = entryKeys.indices.filter { index -> entryKeys[index] in selectedKeys }
                 val expectedPaths = when (action) {
                     BatchAction.ADD_ONE -> {
@@ -85,7 +87,7 @@ object ManyTrackBatchOperationPlannerV2 {
     }
 
     private fun pathKey(path: String): String =
-        PhonePathV1.normalize(path).orEmpty().lowercase()
+        PhonePathV1.normalize(path).orEmpty().lowercase(Locale.ROOT)
 }
 
 enum class RecipeMatch { ALL, ANY }
