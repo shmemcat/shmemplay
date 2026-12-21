@@ -176,11 +176,22 @@ internal fun EqualizerSettingsContent() {
         val btKey = activeRoute.bluetoothProfileKey
         val btName = activeRoute.bluetoothDeviceName
         if (btKey != null && btName != null && btKey !in settings.profiles) {
+            val matchedPreset = EqProfile.suggestedPresetForBluetoothName(btName)
             OutlinedButton(
                 onClick = {
                     val base = settings.profiles[AudioOutputCategory.BLUETOOTH.key]
                         ?: EqProfile.defaultFor(AudioOutputCategory.BLUETOOTH)
-                    val newProfile = base.copy(id = btKey, label = "Bluetooth: $btName")
+                    val newProfile = if (matchedPreset != null) {
+                        EqProfile(
+                            id = btKey,
+                            label = "Bluetooth: $btName",
+                            presetName = matchedPreset.name,
+                            bandGainsDb = matchedPreset.bandGainsDb,
+                            preGainDb = matchedPreset.preGainDb,
+                        )
+                    } else {
+                        base.copy(id = btKey, label = "Bluetooth: $btName")
+                    }
                     val next = settings.copy(
                         profiles = settings.profiles + (btKey to newProfile),
                         manualProfileId = if (settings.autoSwitchByOutput) settings.manualProfileId else btKey,
@@ -190,7 +201,13 @@ internal fun EqualizerSettingsContent() {
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Create profile for $btName")
+                Text(
+                    if (matchedPreset != null) {
+                        "Create profile for $btName (${matchedPreset.name})"
+                    } else {
+                        "Create profile for $btName"
+                    },
+                )
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -222,21 +239,52 @@ internal fun EqualizerSettingsContent() {
             }
         }
         Spacer(Modifier.height(6.dp))
+        Text(
+            "Sound presets",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            EqProfile.PRESETS.forEach { (presetName, presetBands) ->
+            EqProfile.SOUND_PRESETS.forEach { preset ->
                 FilterChip(
-                    selected = editingProfile.presetName == presetName,
+                    selected = editingProfile.presetName == preset.name,
                     onClick = {
                         val updated = editingProfile.copy(
-                            presetName = presetName,
-                            bandGainsDb = presetBands,
+                            presetName = preset.name,
+                            bandGainsDb = preset.bandGainsDb,
+                            preGainDb = preset.preGainDb,
                         )
                         save(settings.copy(profiles = settings.profiles + (updated.id to updated)))
                     },
-                    label = { Text(presetName) },
+                    label = { Text(preset.name) },
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Device presets",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            EqProfile.DEVICE_PRESETS.forEach { preset ->
+                FilterChip(
+                    selected = editingProfile.presetName == preset.name,
+                    onClick = {
+                        val updated = editingProfile.copy(
+                            presetName = preset.name,
+                            bandGainsDb = preset.bandGainsDb,
+                            preGainDb = preset.preGainDb,
+                        )
+                        save(settings.copy(profiles = settings.profiles + (updated.id to updated)))
+                    },
+                    label = { Text(preset.name) },
                 )
             }
         }

@@ -33,6 +33,13 @@ data class AudioOutputRoute(
             ?.let { "bt:${it.lowercase(Locale.ROOT)}" }
 }
 
+data class EqPreset(
+    val name: String,
+    val bandGainsDb: List<Float>,
+    val preGainDb: Float,
+    val isDevicePreset: Boolean = false,
+)
+
 data class EqProfile(
     val id: String,
     val label: String,
@@ -57,14 +64,53 @@ data class EqProfile(
         const val MAX_BAND_DB = 12f
         val FLAT_BANDS = List(10) { 0f }
 
-        val PRESETS: LinkedHashMap<String, List<Float>> = linkedMapOf(
-            "Flat" to listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
-            "Bass Boost" to listOf(5.5f, 4.5f, 3.0f, 1.0f, 0f, 0f, 0f, 0.5f, 1.0f, 1.0f),
-            "Warm" to listOf(2.5f, 2.0f, 1.5f, 0.5f, 0f, -0.5f, -1.0f, -1.5f, -2.0f, -2.5f),
-            "Vocal" to listOf(-2.0f, -1.5f, -0.5f, 1.0f, 2.5f, 3.5f, 3.0f, 1.5f, 0f, -1.0f),
-            "Bright" to listOf(-1.0f, -0.5f, 0f, 0f, 0.5f, 1.0f, 2.0f, 3.0f, 3.5f, 3.5f),
-            "V-Shape" to listOf(4.0f, 3.0f, 1.5f, -1.0f, -2.0f, -1.5f, 0.5f, 2.5f, 3.5f, 4.0f),
+        val PRESET_LIST: List<EqPreset> = listOf(
+            EqPreset("Flat", listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f), preGainDb = 0f),
+            EqPreset("Bass Boost", listOf(5.5f, 4.5f, 3.0f, 1.0f, 0f, 0f, 0f, 0.5f, 1.0f, 1.0f), preGainDb = -5.5f),
+            EqPreset("Warm", listOf(2.5f, 2.0f, 1.5f, 0.5f, 0f, -0.5f, -1.0f, -1.5f, -2.0f, -2.5f), preGainDb = -2.5f),
+            EqPreset("Vocal", listOf(-2.0f, -1.5f, -0.5f, 1.0f, 2.5f, 3.5f, 3.0f, 1.5f, 0f, -1.0f), preGainDb = -3.5f),
+            EqPreset("Bright", listOf(-1.0f, -0.5f, 0f, 0f, 0.5f, 1.0f, 2.0f, 3.0f, 3.5f, 3.5f), preGainDb = -3.5f),
+            EqPreset("V-Shape", listOf(4.0f, 3.0f, 1.5f, -1.0f, -2.0f, -1.5f, 0.5f, 2.5f, 3.5f, 4.0f), preGainDb = -4.0f),
+            EqPreset("Phone Speaker", listOf(-4.0f, -2.0f, 0f, -1.5f, 0f, 1.5f, 2.5f, 1.5f, -1.0f, -2.0f), preGainDb = -2.5f),
+            EqPreset(
+                name = "Sony WH-1000XM5",
+                bandGainsDb = listOf(0f, -1.5f, -4.0f, -3.5f, -0.5f, 1.5f, 3.5f, 2.0f, 2.5f, 3.5f),
+                preGainDb = -4.0f,
+                isDevicePreset = true,
+            ),
+            EqPreset(
+                name = "AirPods Pro 2",
+                bandGainsDb = listOf(1.5f, -0.5f, 0.5f, -1.0f, -1.5f, 0f, 1.0f, -0.5f, 1.0f, -1.5f),
+                preGainDb = -1.5f,
+                isDevicePreset = true,
+            ),
+            EqPreset(
+                name = "Tribit XSound Go",
+                bandGainsDb = listOf(-2.0f, 1.5f, 3.0f, -1.5f, -1.0f, 0f, 1.0f, 1.0f, -0.5f, -1.0f),
+                preGainDb = -3.0f,
+                isDevicePreset = true,
+            ),
         )
+
+        val SOUND_PRESETS: List<EqPreset> = PRESET_LIST.filterNot { it.isDevicePreset }
+        val DEVICE_PRESETS: List<EqPreset> = PRESET_LIST.filter { it.isDevicePreset }
+
+        val PRESETS: LinkedHashMap<String, List<Float>> = LinkedHashMap<String, List<Float>>().apply {
+            PRESET_LIST.forEach { put(it.name, it.bandGainsDb) }
+        }
+
+        fun suggestedPresetForBluetoothName(deviceName: String): EqPreset? {
+            val normalized = deviceName.lowercase(Locale.ROOT)
+            return when {
+                "wh-1000xm5" in normalized || "xm5" in normalized ->
+                    PRESET_LIST.firstOrNull { it.name == "Sony WH-1000XM5" }
+                "airpods pro" in normalized ->
+                    PRESET_LIST.firstOrNull { it.name == "AirPods Pro 2" }
+                "xsound go" in normalized ->
+                    PRESET_LIST.firstOrNull { it.name == "Tribit XSound Go" }
+                else -> null
+            }
+        }
 
         fun defaultFor(category: AudioOutputCategory): EqProfile = EqProfile(
             id = category.key,
