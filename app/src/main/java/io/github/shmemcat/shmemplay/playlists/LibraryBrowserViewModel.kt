@@ -417,6 +417,14 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                     forceRead = true,
                     pruneMissing = false,
                 )
+                val updatedSnapshots = mutableState.value.playlistScan.playlists.map {
+                    if (it.document.uri == document.uri) {
+                        rescanned.playlists.singleOrNull() ?: it.copy(document = renamed)
+                    } else {
+                        it
+                    }
+                }
+                mirrorRecipesToPlaylistFolder(mutableState.value.playlistScan.copy(playlists = updatedSnapshots))
                 renamed to rescanned.playlists.singleOrNull()
             },
             onSuccess = { (renamed, freshSnapshot) ->
@@ -454,6 +462,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                     val recipe = localRecipes.load().first { it.id == document.uri.schemeSpecificPart }
                     require(name.isNotBlank()) { "Enter a playlist name." }
                     localRecipes.save(recipe.copy(name = name.trim()))
+                    mirrorRecipesToPlaylistFolder(mutableState.value.playlistScan)
                 }
             }.onSuccess { refreshLivePlaylists() }
                 .onFailure { setError(it.message ?: "Could not rename live playlist.") }
@@ -466,7 +475,12 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             return
         }
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { localRecipes.remove(document.uri.schemeSpecificPart) } }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    localRecipes.remove(document.uri.schemeSpecificPart)
+                    mirrorRecipesToPlaylistFolder(mutableState.value.playlistScan)
+                }
+            }
                 .onSuccess { refreshLivePlaylists() }
                 .onFailure { setError(it.message ?: "Could not remove live playlist.") }
         }
@@ -478,7 +492,9 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
             val scan = mutableState.value.playlistScan
             val tracks = currentTracks()
             runCatching {
-                val definitions = withContext(Dispatchers.IO) { localRecipes.load() }
+                val definitions = withContext(Dispatchers.IO) {
+                    syncRecipesWithPlaylistFolder(scan)
+                }
                 val live = withContext(Dispatchers.Default) {
                     localRecipes.evaluate(definitions, scan, tracks)
                 }
@@ -492,6 +508,40 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                 setError("Could not read local recipes. Saved definitions were kept: " + it.message)
             }
         }
+    }
+
+    private fun syncRecipesWithPlaylistFolder(scan: PlaylistLibraryScan): List<LocalPlaylistRecipe> {
+        val local = localRecipes.load()
+        val grant = mutableState.value.grant as? PlaylistTreeGrantState.Valid ?: return local
+        val sidecarBytes = treeService.readSidecarFile(grant.treeUri, LiveRecipeSyncStore.SIDECAR_FILE_NAME)
+            .getOrNull()
+        if (sidecarBytes == null) {
+            if (local.isNotEmpty()) {
+                val encoded = LiveRecipeSyncStore.encodePortable(local, scan.playlists)
+                treeService.writeSidecarFile(grant.treeUri, LiveRecipeSyncStore.SIDECAR_FILE_NAME, encoded)
+            }
+            return local
+        }
+        val remoteDoc = runCatching {
+            LiveRecipeSyncStore.decodePortableDocument(sidecarBytes, scan.playlists)
+        }.getOrNull() ?: return local
+        val merged = LiveRecipeSyncStore.merge(local, remoteDoc.recipes, authoritative = remoteDoc.authoritative)
+        if (merged.localChanged) {
+            localRecipes.replaceAll(merged.merged)
+        }
+        if (merged.shouldWriteSidecar) {
+            val origins = remoteDoc.recipes.associate { it.recipe.id to it.origin }
+            val encoded = LiveRecipeSyncStore.encodePortable(merged.merged, scan.playlists, originsById = origins)
+            treeService.writeSidecarFile(grant.treeUri, LiveRecipeSyncStore.SIDECAR_FILE_NAME, encoded)
+        }
+        return merged.merged
+    }
+
+    private fun mirrorRecipesToPlaylistFolder(scan: PlaylistLibraryScan) {
+        val grant = mutableState.value.grant as? PlaylistTreeGrantState.Valid ?: return
+        val recipes = localRecipes.load()
+        val encoded = LiveRecipeSyncStore.encodePortable(recipes, scan.playlists)
+        treeService.writeSidecarFile(grant.treeUri, LiveRecipeSyncStore.SIDECAR_FILE_NAME, encoded)
     }
 
     fun createNestedPlaylist(
@@ -547,6 +597,7 @@ class LibraryBrowserViewModel(application: Application) : AndroidViewModel(appli
                                 excludeDuplicates = excludeDuplicates,
                             ),
                         )
+                        mirrorRecipesToPlaylistFolder(mutableState.value.playlistScan)
                     }
                     selected
                 }

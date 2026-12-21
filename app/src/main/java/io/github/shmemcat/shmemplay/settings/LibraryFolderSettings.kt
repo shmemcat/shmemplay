@@ -19,6 +19,13 @@ class LibraryFolderSettings(context: Context) {
         }
     }
 
+    fun clear() {
+        preferences.edit {
+            putBoolean(CONFIGURED, false)
+            remove(FOLDERS)
+        }
+    }
+
     private companion object {
         const val CONFIGURED = "configured"
         const val FOLDERS = "folders"

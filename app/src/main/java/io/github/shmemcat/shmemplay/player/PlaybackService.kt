@@ -19,13 +19,23 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import io.github.shmemcat.shmemplay.MainActivity
+import io.github.shmemcat.shmemplay.domain.AudioTextTags
+import io.github.shmemcat.shmemplay.domain.ReplayGainCalculator
+import io.github.shmemcat.shmemplay.domain.ReplayGainData
+import android.content.Context
+import android.net.Uri
+import android.util.LruCache
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,9 +58,18 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var tickerJob: Job? = null
     private var loadedQueueId: String? = null
+    private var loadedTrackId: String? = null
     private val reconnect = DisconnectResumeGuard()
     private lateinit var headset: HeadsetSettings
     private var unregisterHeadsetObserver: (() -> Unit)? = null
+    private lateinit var replayGainSettings: ReplayGainSettings
+    private var unregisterReplayGainObserver: (() -> Unit)? = null
+    private lateinit var eqSettings: AudioProfileSettings
+    private var unregisterEqObserver: (() -> Unit)? = null
+    private val replayGainProcessor = ReplayGainAudioProcessor()
+    private val replayGainCache = LruCache<String, ReplayGainData>(512)
+    private var replayGainJob: Job? = null
+    private val eqController = AudioEqController()
     private lateinit var audioManager: AudioManager
     private lateinit var baseDataSourceFactory: DefaultDataSource.Factory
     private val handler = Handler(Looper.getMainLooper())
@@ -72,6 +91,7 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
     }
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            refreshOutputAudioProfile()
             val bluetooth = addedDevices.any {
                 it.isSink && (
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
@@ -95,6 +115,10 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
             if (reconnect.consume(q?.id, q?.currentId, enabled = true)) {
                 repository.resumeActiveFromReconnect(q!!.id)
             }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refreshOutputAudioProfile()
         }
     }
 
@@ -122,9 +146,25 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
         super.onCreate()
         repository = PlayerRepository.get(this)
         headset = HeadsetSettings(this)
+        replayGainSettings = ReplayGainSettings(this)
+        eqSettings = AudioProfileSettings(this)
         audioManager = getSystemService(AudioManager::class.java)
         baseDataSourceFactory = DefaultDataSource.Factory(this)
-        exo = ExoPlayer.Builder(this)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                @Suppress("DEPRECATION")
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(replayGainProcessor))
+                    .build()
+            }
+        }
+        exo = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -138,6 +178,9 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
             .setSeekForwardIncrementMs(10_000)
             .build()
         exo.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                refreshOutputAudioProfile()
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
                     stopTicker()
@@ -270,6 +313,12 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
                 }
             }
         }
+        unregisterReplayGainObserver = replayGainSettings.observe {
+            handler.post { updateReplayGainForActiveQueue() }
+        }
+        unregisterEqObserver = eqSettings.observe {
+            handler.post { refreshOutputAudioProfile() }
+        }
         serviceScope.launch {
             repository.state
                 .map { Triple(it.book.revision, it.book.activeId, it.book.active?.currentId) }
@@ -281,15 +330,105 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
                 }
         }
         audioManager.registerAudioDeviceCallback(devices, handler)
+        refreshOutputAudioProfile()
+        updateReplayGainForActiveQueue()
+    }
+
+    private fun refreshOutputAudioProfile() {
+        val route = AudioOutputRouteDetector.detect(audioManager)
+        val prefs = eqSettings.load()
+        val sessionId = runCatching { exo.audioSessionId }.getOrDefault(0)
+        eqController.apply(sessionId, prefs.enabled, prefs.resolveProfileFor(route))
+    }
+
+    private fun updateReplayGainForActiveQueue(queueOverride: MusicQueue? = null) {
+        replayGainJob?.cancel()
+        val prefs = replayGainSettings.load()
+        if (!prefs.enabled) {
+            replayGainProcessor.setGain(1.0f)
+            return
+        }
+        val queue = queueOverride ?: repository.state.value.book.active
+        val current = queue?.current
+        if (queue == null || current == null) {
+            replayGainProcessor.setGain(1.0f)
+            return
+        }
+        val isAlbumContext = isInAlbumContext(queue, current)
+        val cached = replayGainCache.get(current.id)
+        if (cached != null) {
+            val gain = ReplayGainCalculator.computeLinearGain(
+                enabled = true,
+                data = cached.takeIf { it.hasAny },
+                mode = prefs.mode,
+                isAlbumContext = isAlbumContext,
+                preampDb = prefs.preampDb,
+                fallbackGainDb = prefs.fallbackGainDb,
+                preventClipping = prefs.preventClipping,
+            )
+            replayGainProcessor.setGain(gain)
+            return
+        }
+        // Reset immediately to neutral/fallback so the previous track's gain never bleeds into the new song
+        replayGainProcessor.setGain(
+            ReplayGainCalculator.computeLinearGain(
+                enabled = true,
+                data = null,
+                mode = prefs.mode,
+                isAlbumContext = isAlbumContext,
+                preampDb = prefs.preampDb,
+                fallbackGainDb = prefs.fallbackGainDb,
+                preventClipping = prefs.preventClipping,
+            ),
+        )
+        val expectedQueueId = queue.id
+        val expectedTrackId = current.id
+        replayGainJob = serviceScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(Uri.parse(current.uri))?.use { stream ->
+                        AudioTextTags.read(stream).replayGain
+                    }
+                }.getOrNull() ?: ReplayGainData()
+            }
+            replayGainCache.put(expectedTrackId, loaded)
+            if (loadedQueueId != expectedQueueId || loadedTrackId != expectedTrackId) {
+                return@launch
+            }
+            val latestPrefs = replayGainSettings.load()
+            val gain = ReplayGainCalculator.computeLinearGain(
+                enabled = latestPrefs.enabled,
+                data = loaded.takeIf { it.hasAny },
+                mode = latestPrefs.mode,
+                isAlbumContext = isAlbumContext,
+                preampDb = latestPrefs.preampDb,
+                fallbackGainDb = latestPrefs.fallbackGainDb,
+                preventClipping = latestPrefs.preventClipping,
+            )
+            replayGainProcessor.setGain(gain)
+        }
+    }
+
+    private fun isInAlbumContext(queue: MusicQueue, current: QueueTrack): Boolean {
+        if (queue.policy.shuffle) return false
+        val album = current.album.trim()
+        if (album.isEmpty() || album.equals("Unknown album", ignoreCase = true)) return false
+        val idx = queue.entries.indexOfFirst { it.id == current.id }
+        if (idx < 0) return false
+        val prevSame = idx > 0 && queue.entries[idx - 1].album.equals(album, ignoreCase = true)
+        val nextSame = idx + 1 < queue.entries.size && queue.entries[idx + 1].album.equals(album, ignoreCase = true)
+        return prevSame || nextSame
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun releaseActiveMedia() {
         stopTicker()
+        replayGainJob?.cancel()
         exo.pause()
         exo.clearMediaItems()
         loadedQueueId = null
+        loadedTrackId = null
     }
 
     override fun apply(book: QueueBook, play: Boolean?, seek: Boolean) {
@@ -299,7 +438,7 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
             releaseActiveMedia()
             return
         }
-        val changed = loadedQueueId != q.id || exo.currentMediaItem?.mediaId != current.id
+        val changed = loadedQueueId != q.id || loadedTrackId != current.id || exo.currentMediaItem?.mediaId != current.id
         if (changed || seek || play != null) reconnect.invalidate()
         if (changed) {
             val continuePlaying = play ?: exo.playWhenReady
@@ -316,9 +455,13 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
             val source = DefaultMediaSourceFactory(dataSources).createMediaSource(item)
             exo.setMediaSource(source, q.positionMs)
             loadedQueueId = q.id
+            loadedTrackId = current.id
+            updateReplayGainForActiveQueue(q)
+            refreshOutputAudioProfile()
             exo.prepare()
             exo.playWhenReady = continuePlaying
         } else {
+            updateReplayGainForActiveQueue(q)
             if (seek) exo.seekTo(q.positionMs)
             if (play != null) {
                 if (play && (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) {
@@ -332,8 +475,14 @@ class PlaybackService : MediaLibraryService(), PlaybackEngine {
 
     override fun onDestroy() {
         stopTicker()
+        replayGainJob?.cancel()
         unregisterHeadsetObserver?.invoke()
         unregisterHeadsetObserver = null
+        unregisterReplayGainObserver?.invoke()
+        unregisterReplayGainObserver = null
+        unregisterEqObserver?.invoke()
+        unregisterEqObserver = null
+        eqController.release()
         audioManager.unregisterAudioDeviceCallback(devices)
         handler.removeCallbacks(clickAction)
         repository.detach(this)

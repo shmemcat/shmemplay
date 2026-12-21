@@ -10,6 +10,7 @@ import io.github.shmemcat.shmemplay.domain.AudioTextTags
 import io.github.shmemcat.shmemplay.domain.Genres
 import io.github.shmemcat.shmemplay.domain.PRIMARY_STORAGE_ROOT
 import io.github.shmemcat.shmemplay.domain.PhonePathV1
+import io.github.shmemcat.shmemplay.domain.ReplayGainData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -33,6 +34,7 @@ data class LibraryTrack(
     val albumId: Long?,
     val trackNumber: Int? = null,
     val discNumber: Int? = null,
+    val replayGain: ReplayGainData? = null,
 ) {
     val genres: List<String> get() = Genres.split(genre)
     val artists: List<String> get() = Artists.split(artist)
@@ -212,6 +214,7 @@ class MediaStoreMusicLibraryRepository(private val context: Context) : MusicLibr
                         albumId = row.albumId,
                         trackNumber = row.trackNumber,
                         discNumber = row.discNumber,
+                        replayGain = embedded.replayGain.takeIf { it.hasAny },
                     )
                 }
             }

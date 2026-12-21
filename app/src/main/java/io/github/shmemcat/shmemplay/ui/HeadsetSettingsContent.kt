@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +28,10 @@ internal fun HeadsetSettingsContent() {
     var settings by remember { mutableStateOf(HeadsetPreferences()) }
     LaunchedEffect(store) {
         settings = withContext(Dispatchers.IO) { store.load() }
+    }
+    DisposableEffect(store) {
+        val unregister = store.observe { updated -> settings = updated }
+        onDispose(unregister)
     }
     fun save(value: HeadsetPreferences) {
         settings = value

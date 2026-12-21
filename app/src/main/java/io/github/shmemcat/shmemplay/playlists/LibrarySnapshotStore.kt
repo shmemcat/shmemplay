@@ -3,6 +3,7 @@ package io.github.shmemcat.shmemplay.playlists
 import android.content.Context
 import android.util.AtomicFile
 import androidx.core.net.toUri
+import io.github.shmemcat.shmemplay.domain.ReplayGainData
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
 import io.github.shmemcat.shmemplay.tracks.MediaStoreIdentity
 import java.io.DataInputStream
@@ -33,15 +34,34 @@ internal class LibrarySnapshotStore(context: Context) {
     private fun readAtomic(target: AtomicFile): LibrarySnapshot? = runCatching {
         target.openRead().use { stream ->
             val input = DataInputStream(stream.buffered(64 * 1024))
-            require(input.readInt() == 0x53484C31 && input.readInt() == 4)
+            require(input.readInt() == 0x53484C31 && input.readInt() == 5)
             val tracks = List(input.count(1_000_000)) {
+                val identity = MediaStoreIdentity(input.readUTF(), input.readLong())
+                val contentUri = input.readUTF().toUri()
+                val displayName = input.readUTF()
+                val relativePath = input.optional()
+                val title = input.readUTF()
+                val artist = input.readUTF()
+                val album = input.readUTF()
+                val genre = input.readUTF()
+                val durationMs = input.readLong()
+                val albumId = if (input.readBoolean()) input.readLong() else null
+                val trackNumber = if (input.readBoolean()) input.readInt() else null
+                val discNumber = if (input.readBoolean()) input.readInt() else null
+                val rgMask = input.readUnsignedByte()
+                val replayGain = if (rgMask == 0) {
+                    null
+                } else {
+                    ReplayGainData(
+                        trackGainDb = if (rgMask and 1 != 0) input.readFloat() else null,
+                        trackPeak = if (rgMask and 2 != 0) input.readFloat() else null,
+                        albumGainDb = if (rgMask and 4 != 0) input.readFloat() else null,
+                        albumPeak = if (rgMask and 8 != 0) input.readFloat() else null,
+                    )
+                }
                 LibraryTrack(
-                    MediaStoreIdentity(input.readUTF(), input.readLong()), input.readUTF().toUri(),
-                    input.readUTF(), input.optional(), input.readUTF(), input.readUTF(),
-                    input.readUTF(), input.readUTF(), input.readLong(),
-                    if (input.readBoolean()) input.readLong() else null,
-                    if (input.readBoolean()) input.readInt() else null,
-                    if (input.readBoolean()) input.readInt() else null,
+                    identity, contentUri, displayName, relativePath, title, artist,
+                    album, genre, durationMs, albumId, trackNumber, discNumber, replayGain,
                 )
             }
             require(input.read() == -1)
@@ -55,7 +75,7 @@ internal class LibrarySnapshotStore(context: Context) {
         val stream = file.startWrite()
         try {
             val out = DataOutputStream(stream.buffered(64 * 1024))
-            out.writeInt(0x53484C31); out.writeInt(4)
+            out.writeInt(0x53484C31); out.writeInt(5)
             out.writeInt(snapshot.tracks.size)
             snapshot.tracks.forEach { t ->
                 out.writeUTF(t.identity.volumeName); out.writeLong(t.identity.mediaId); out.writeUTF(t.contentUri.toString())
@@ -64,6 +84,16 @@ internal class LibrarySnapshotStore(context: Context) {
                 out.writeBoolean(t.albumId != null); t.albumId?.let(out::writeLong)
                 out.writeBoolean(t.trackNumber != null); t.trackNumber?.let(out::writeInt)
                 out.writeBoolean(t.discNumber != null); t.discNumber?.let(out::writeInt)
+                val rg = t.replayGain
+                val mask = (if (rg?.trackGainDb != null) 1 else 0) or
+                    (if (rg?.trackPeak != null) 2 else 0) or
+                    (if (rg?.albumGainDb != null) 4 else 0) or
+                    (if (rg?.albumPeak != null) 8 else 0)
+                out.writeByte(mask)
+                rg?.trackGainDb?.let(out::writeFloat)
+                rg?.trackPeak?.let(out::writeFloat)
+                rg?.albumGainDb?.let(out::writeFloat)
+                rg?.albumPeak?.let(out::writeFloat)
             }
             out.flush()
             file.finishWrite(stream)

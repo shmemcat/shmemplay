@@ -247,6 +247,18 @@ class PlayerRepository internal constructor(
         return state.value.book
     }
 
+    /** Captures live playback position from the audio engine for accurate local-state backups. */
+    suspend fun snapshotBook(): QueueBook {
+        if (state.value.corruptStore) return QueueBook()
+        val readyOk = runCatching { restored.await() }.isSuccess
+        if (!readyOk) return state.value.book
+        var snapshot = state.value.book
+        serialized {
+            snapshot = capture()
+        }
+        return snapshot
+    }
+
     /** Car/controller commands use the same serialization and identity-checked engine as the phone. */
     internal suspend fun selectFromController(selection: QueueMediaLibrary.Selection, positionMs: Long?) = serialized {
         val before = capture()
@@ -541,10 +553,38 @@ class PlayerRepository internal constructor(
         }
     }
 
-    fun shuffleAndPlay(name: String, tracks: List<LibraryTrack>) {
+    fun shuffleAndPlay(name: String, tracks: List<LibraryTrack>) =
+        shuffleAndPlay(name, tracks, ShuffleMode.STANDARD, emptyMap())
+
+    fun shuffleAndPlay(
+        name: String,
+        tracks: List<LibraryTrack>,
+        mode: ShuffleMode,
+        playCounts: Map<String, Int> = emptyMap(),
+    ) {
         if (tracks.isEmpty()) return
+        val sourceOrder = tracks.map { it.stableId }.distinct()
+        val prepared = if (mode == ShuffleMode.ALBUM) {
+            tracks.sortedWith(
+                compareBy<LibraryTrack>(
+                    { it.albumId ?: Long.MAX_VALUE },
+                    { it.album.lowercase() },
+                    { it.discNumber ?: Int.MAX_VALUE },
+                    { it.trackNumber ?: Int.MAX_VALUE },
+                ),
+            ).map(LibraryTrack::toQueueTrack)
+        } else {
+            tracks.map(LibraryTrack::toQueueTrack)
+        }
         change(true, true) {
-            it.createShuffled(UUID.randomUUID().toString(), name, tracks.map(LibraryTrack::toQueueTrack))
+            it.createShuffledWith(
+                id = UUID.randomUUID().toString(),
+                name = name,
+                tracks = prepared,
+                mode = mode,
+                playCounts = playCounts,
+                sourceOrder = sourceOrder,
+            )
         }
     }
 
@@ -557,10 +597,20 @@ class PlayerRepository internal constructor(
         }
     }
 
-    fun shuffleQueueMatches(name: String, matches: List<QueueTrack>) {
+    fun shuffleQueueMatches(name: String, matches: List<QueueTrack>) =
+        shuffleQueueMatches(name, matches, ShuffleMode.STANDARD, emptyMap())
+
+    fun shuffleQueueMatches(
+        name: String,
+        matches: List<QueueTrack>,
+        mode: ShuffleMode,
+        playCounts: Map<String, Int> = emptyMap(),
+    ) {
         val entries = matches.filterNot(QueueTrack::unavailable)
         if (entries.isEmpty()) return
-        change(true, true) { it.createShuffled(UUID.randomUUID().toString(), name, entries) }
+        change(true, true) {
+            it.createShuffledWith(UUID.randomUUID().toString(), name, entries, mode, playCounts)
+        }
     }
 
     fun createAdditional(tracks: List<LibraryTrack>, name: String = "New queue") = change { before ->
@@ -633,7 +683,52 @@ class PlayerRepository internal constructor(
 
     fun delete(id: String) = change { it.delete(id) }
 
+    /**
+     * Replaces all saved queues from a verified local-state backup, pausing active playback safely.
+     * Works even if the previous queue store on disk was corrupt.
+     */
+    suspend fun restoreBook(restoredBook: QueueBook) {
+        val completion = CompletableDeferred<Unit>()
+        commands.send {
+            try {
+                val next = restoredBook.copy(revision = state.value.book.revision + 1)
+                val activePos = next.active?.positionMs ?: 0L
+                withContext(Dispatchers.IO) {
+                    atomicWrite(file) { QueueCodec.write(next, it) }
+                    progress.delete()
+                }
+                restored = CompletableDeferred(Unit)
+                lastCheckpoint = null
+                checkpointSeq = 0L
+                mutablePositionMs.value = activePos
+                mutableState.value = state.value.copy(
+                    book = next,
+                    ready = true,
+                    playing = false,
+                    positionMs = activePos,
+                    corruptStore = false,
+                    error = null,
+                )
+                engine?.apply(next, false, true)
+                capture()
+                completion.complete(Unit)
+            } catch (cancelled: CancellationException) {
+                completion.cancel(cancelled)
+                throw cancelled
+            } catch (failure: Throwable) {
+                completion.completeExceptionally(failure)
+            }
+        }
+        completion.await()
+    }
+
     fun shuffle(id: String) = change { it.edit(id) { q -> q.shuffled(!q.policy.shuffle) } }
+
+    fun shuffleWithMode(id: String, mode: ShuffleMode, playCounts: Map<String, Int> = emptyMap()) = change {
+        it.edit(id) { q -> q.shuffledWith(mode, playCounts) }
+    }
+
+    fun unshuffle(id: String) = change { it.edit(id) { q -> q.shuffled(false) } }
 
     fun policy(id: String, policy: QueuePolicy) = change {
         it.edit(id) { q -> q.copy(policy = policy.copy(shuffle = q.policy.shuffle)) }

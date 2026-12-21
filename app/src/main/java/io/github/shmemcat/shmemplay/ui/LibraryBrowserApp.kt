@@ -1,8 +1,11 @@
 package io.github.shmemcat.shmemplay.ui
 
 import io.github.shmemcat.shmemplay.R
+import io.github.shmemcat.shmemplay.player.ListeningStatsRepository
 import io.github.shmemcat.shmemplay.player.PlayerRepository
 import io.github.shmemcat.shmemplay.player.PlayerUiState
+import io.github.shmemcat.shmemplay.player.ShuffleMode
+import io.github.shmemcat.shmemplay.player.ShuffleStrategies
 import io.github.shmemcat.shmemplay.player.toLibraryTrack
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -160,6 +163,10 @@ fun LibraryBrowserApp(
     playerRepository: PlayerRepository? = null,
 ) {
     val playerState = playerRepository?.state?.collectAsState()?.value ?: PlayerUiState()
+    val appContext = LocalContext.current.applicationContext
+    val playCountTotals by remember(appContext) {
+        runCatching { ListeningStatsRepository.get(appContext).observeAllTimePlayTotals() }.getOrNull()
+    }?.collectAsState(initial = emptyMap()) ?: remember { mutableStateOf(emptyMap<String, Int>()) }
     var addSelectionToQueue by remember { mutableStateOf(false) }
     var sectionName by rememberSaveable { mutableStateOf(BrowserSection.NOW_PLAYING.name) }
     var detailKind by rememberSaveable { mutableStateOf<String?>(null) }
@@ -306,6 +313,27 @@ fun LibraryBrowserApp(
     val playlistQueueName = openPlaylist?.let { snapshot ->
         searchQueueName ?: if (snapshot.live) snapshot.document.displayName else snapshot.document.displayName.substringBeforeLast('.')
     }
+    val showTopBrowseShuffle = !showSearchPlayback && openPlaylist == null && playerRepository != null && !projection.loading &&
+        currentTracks.isNotEmpty() && (
+            (detail == null && section == BrowserSection.SONGS) ||
+                detail?.kind in setOf(DetailKind.ARTIST, DetailKind.GENRE, DetailKind.ALBUM)
+            )
+    val canAlbumShuffleCurrent = remember(section, detail?.kind, currentTracks, projection.queueRows) {
+        if (detail?.kind == DetailKind.ALBUM) {
+            false
+        } else if (section == BrowserSection.QUEUES) {
+            ShuffleStrategies.canAlbumShuffle(projection.queueRows)
+        } else {
+            hasMultipleAlbums(currentTracks)
+        }
+    }
+    val canSmartShuffleCurrent = remember(section, currentTracks, projection.queueRows) {
+        if (section == BrowserSection.QUEUES) {
+            ShuffleStrategies.canSmartShuffle(projection.queueRows)
+        } else {
+            currentTracks.size >= 2
+        }
+    }
 
     fun openNowPlaying() {
         sectionName = BrowserSection.NOW_PLAYING.name
@@ -392,9 +420,12 @@ fun LibraryBrowserApp(
                     },
                     onSettings = { showSettings = true },
                     showSearchPlayback = showSearchPlayback,
+                    showTopBrowseShuffle = showTopBrowseShuffle,
                     showRemainingOptions = section == BrowserSection.QUEUES,
                     canPlaySearchResults = canPlaySearchResults,
                     canPlayRemaining = playerRepository != null && remainingSearchRows.isNotEmpty(),
+                    canAlbumShuffle = canAlbumShuffleCurrent,
+                    canSmartShuffle = canSmartShuffleCurrent,
                     onPlaySearchResults = {
                         if (section == BrowserSection.QUEUES) {
                             playerRepository?.playQueueMatchesInOrder(searchQueueName ?: section.label, projection.queueRows)
@@ -403,11 +434,21 @@ fun LibraryBrowserApp(
                         }
                         openNowPlaying()
                     },
-                    onShuffleSearchResults = {
+                    onShuffleSearchResults = { mode ->
                         if (section == BrowserSection.QUEUES) {
-                            playerRepository?.shuffleQueueMatches(searchQueueName ?: section.label, projection.queueRows)
+                            playerRepository?.shuffleQueueMatches(
+                                searchQueueName ?: section.label,
+                                projection.queueRows,
+                                mode,
+                                playCountTotals,
+                            )
                         } else {
-                            playerRepository?.shuffleAndPlay(searchQueueName ?: section.label, currentTracks)
+                            playerRepository?.shuffleAndPlay(
+                                searchQueueName ?: detailTitle(detail, state) ?: section.label,
+                                currentTracks,
+                                mode,
+                                playCountTotals,
+                            )
                         }
                         openNowPlaying()
                     },
@@ -415,8 +456,13 @@ fun LibraryBrowserApp(
                         playerRepository?.playQueueMatchesInOrder(searchQueueName ?: section.label, remainingSearchRows)
                         openNowPlaying()
                     },
-                    onShuffleRemaining = {
-                        playerRepository?.shuffleQueueMatches(searchQueueName ?: section.label, remainingSearchRows)
+                    onShuffleRemaining = { mode ->
+                        playerRepository?.shuffleQueueMatches(
+                            searchQueueName ?: section.label,
+                            remainingSearchRows,
+                            mode,
+                            playCountTotals,
+                        )
                         openNowPlaying()
                     },
                     onRules = {
@@ -436,12 +482,14 @@ fun LibraryBrowserApp(
                     menuExpanded = playlistMenuExpanded,
                     onMenuExpanded = { playlistMenuExpanded = it },
                     canPlay = canPlayPlaylist,
+                    canAlbumShuffle = canAlbumShuffleCurrent,
+                    canSmartShuffle = canSmartShuffleCurrent,
                     onPlay = {
                         playlistQueueName?.let { playerRepository?.playAllInOrder(it, currentTracks) }
                         openNowPlaying()
                     },
-                    onShuffle = {
-                        playlistQueueName?.let { playerRepository?.shuffleAndPlay(it, currentTracks) }
+                    onShuffle = { mode ->
+                        playlistQueueName?.let { playerRepository?.shuffleAndPlay(it, currentTracks, mode, playCountTotals) }
                         openNowPlaying()
                     },
                     onRules = {
@@ -620,6 +668,7 @@ fun LibraryBrowserApp(
         SettingsSheet(
             state = state,
             actions = actions,
+            playerRepository = playerRepository,
             onOpenListeningStats = {
                 showSettings = false
                 showStats = true
@@ -677,13 +726,16 @@ private fun BrowserTopBar(
     onBack: () -> Unit,
     onSettings: () -> Unit,
     showSearchPlayback: Boolean,
+    showTopBrowseShuffle: Boolean,
     showRemainingOptions: Boolean,
     canPlaySearchResults: Boolean,
     canPlayRemaining: Boolean,
+    canAlbumShuffle: Boolean,
+    canSmartShuffle: Boolean,
     onPlaySearchResults: () -> Unit,
-    onShuffleSearchResults: () -> Unit,
+    onShuffleSearchResults: (ShuffleMode) -> Unit,
     onPlayRemaining: () -> Unit,
-    onShuffleRemaining: () -> Unit,
+    onShuffleRemaining: (ShuffleMode) -> Unit,
     showRules: Boolean,
     onRules: () -> Unit,
     onNewPlaylist: () -> Unit,
@@ -741,19 +793,34 @@ private fun BrowserTopBar(
                             onAll = onPlaySearchResults,
                             onRemaining = onPlayRemaining,
                         )
-                        QueueSearchPlaybackButton(
-                            icon = R.drawable.ic_shuffle,
-                            label = "Shuffle all search results",
-                            verb = "Shuffle",
+                        ShuffleDropdownButton(
+                            label = "Shuffle search results",
                             enabled = canPlaySearchResults,
-                            canPlayRemaining = canPlayRemaining,
-                            onAll = onShuffleSearchResults,
-                            onRemaining = onShuffleRemaining,
+                            canAlbumShuffle = canAlbumShuffle,
+                            canSmartShuffle = canSmartShuffle,
+                            showRemainingOption = true,
+                            canShuffleRemaining = canPlayRemaining,
+                            onShuffle = onShuffleSearchResults,
+                            onShuffleRemaining = onShuffleRemaining,
                         )
                     } else {
                         PlayerButton(R.drawable.ic_play, "Play all search results", canPlaySearchResults, onPlaySearchResults)
-                        PlayerButton(R.drawable.ic_shuffle, "Shuffle all search results", canPlaySearchResults, onShuffleSearchResults)
+                        ShuffleDropdownButton(
+                            label = "Shuffle search results",
+                            enabled = canPlaySearchResults,
+                            canAlbumShuffle = canAlbumShuffle,
+                            canSmartShuffle = canSmartShuffle,
+                            onShuffle = onShuffleSearchResults,
+                        )
                     }
+                } else if (showTopBrowseShuffle) {
+                    ShuffleDropdownButton(
+                        label = "Shuffle",
+                        enabled = true,
+                        canAlbumShuffle = canAlbumShuffle,
+                        canSmartShuffle = canSmartShuffle,
+                        onShuffle = onShuffleSearchResults,
+                    )
                 }
                 PlayerButton(R.drawable.ic_settings, "Settings", action = onSettings)
             }
@@ -822,6 +889,104 @@ private fun TrackSortButton(label: String, sort: TrackSort, onSort: (TrackSort) 
 }
 
 @Composable
+private fun ShuffleDropdownButton(
+    label: String,
+    enabled: Boolean,
+    canAlbumShuffle: Boolean,
+    canSmartShuffle: Boolean,
+    showRemainingOption: Boolean = false,
+    canShuffleRemaining: Boolean = false,
+    onShuffle: (ShuffleMode) -> Unit,
+    onShuffleRemaining: ((ShuffleMode) -> Unit)? = null,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val hasExtraOptions = canAlbumShuffle || canSmartShuffle || showRemainingOption
+    Box {
+        PlayerButton(R.drawable.ic_shuffle, label, enabled) {
+            if (hasExtraOptions) {
+                expanded = true
+            } else {
+                onShuffle(ShuffleMode.STANDARD)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(if (showRemainingOption) "Shuffle all" else "Shuffle") },
+                enabled = enabled,
+                onClick = {
+                    expanded = false
+                    onShuffle(ShuffleMode.STANDARD)
+                },
+            )
+            if (showRemainingOption && onShuffleRemaining != null) {
+                DropdownMenuItem(
+                    text = { Text("Shuffle remaining") },
+                    enabled = canShuffleRemaining,
+                    onClick = {
+                        expanded = false
+                        onShuffleRemaining(ShuffleMode.STANDARD)
+                    },
+                )
+            }
+            if (canAlbumShuffle) {
+                DropdownMenuItem(
+                    text = { Text("Shuffle albums") },
+                    enabled = enabled,
+                    onClick = {
+                        expanded = false
+                        onShuffle(ShuffleMode.ALBUM)
+                    },
+                )
+            }
+            if (canSmartShuffle) {
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text("Smart shuffle")
+                            Text(
+                                "Artist-spaced · least played",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    enabled = enabled,
+                    onClick = {
+                        expanded = false
+                        onShuffle(ShuffleMode.SMART)
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun hasMultipleAlbums(tracks: List<LibraryTrack>): Boolean {
+    var firstKey: String? = null
+    var hasKnownAlbum = false
+    var hasMultipleGroups = false
+    for (track in tracks) {
+        val albumName = track.album.trim()
+        val isKnown = albumName.isNotEmpty() && !albumName.equals("Unknown album", ignoreCase = true)
+        if (isKnown) hasKnownAlbum = true
+        val key = if (!isKnown) {
+            "unknown:${track.stableId}"
+        } else if (track.albumId != null) {
+            "id:${track.albumId}"
+        } else {
+            "name:${albumName.lowercase()}"
+        }
+        if (firstKey == null) {
+            firstKey = key
+        } else if (key != firstKey) {
+            hasMultipleGroups = true
+        }
+        if (hasKnownAlbum && hasMultipleGroups) return true
+    }
+    return false
+}
+
+@Composable
 private fun PlaylistActionBar(
     playlist: PlaylistSnapshot,
     sort: TrackSort,
@@ -829,8 +994,10 @@ private fun PlaylistActionBar(
     menuExpanded: Boolean,
     onMenuExpanded: (Boolean) -> Unit,
     canPlay: Boolean,
+    canAlbumShuffle: Boolean,
+    canSmartShuffle: Boolean,
     onPlay: () -> Unit,
-    onShuffle: () -> Unit,
+    onShuffle: (ShuffleMode) -> Unit,
     onRules: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -846,7 +1013,13 @@ private fun PlaylistActionBar(
                 TrackSortButton("playlist", sort, onSort)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PlayerButton(R.drawable.ic_play, "Play playlist in order", canPlay, onPlay)
-                    PlayerButton(R.drawable.ic_shuffle, "Shuffle playlist", canPlay, onShuffle)
+                    ShuffleDropdownButton(
+                        label = "Shuffle playlist",
+                        enabled = canPlay,
+                        canAlbumShuffle = canAlbumShuffle,
+                        canSmartShuffle = canSmartShuffle,
+                        onShuffle = onShuffle,
+                    )
                     Box {
                         PlayerButton(R.drawable.ic_ellipsis, "Playlist options") { onMenuExpanded(true) }
                         DropdownMenu(
@@ -1561,6 +1734,7 @@ internal fun SearchBar(query: String, onQueryChange: (String) -> Unit, onClear: 
 private fun SettingsSheet(
     state: LibraryBrowserState,
     actions: LibraryBrowserActions,
+    playerRepository: PlayerRepository?,
     onOpenListeningStats: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1663,6 +1837,17 @@ private fun SettingsSheet(
                         Spacer(Modifier.height(18.dp))
                         PlaylistHistoryUndoSection(state, actions)
                     }
+                    Spacer(Modifier.height(18.dp))
+                    ReplayGainSettingsContent()
+                    Spacer(Modifier.height(18.dp))
+                    EqualizerSettingsContent()
+                    Spacer(Modifier.height(18.dp))
+                    AppearanceSettingsContent()
+                    Spacer(Modifier.height(18.dp))
+                    LocalStateBackupContent(
+                        playerRepository = playerRepository,
+                        onRestored = { actions.refreshLibrary() },
+                    )
                     Spacer(Modifier.height(18.dp))
                     HeadsetSettingsContent()
                     AudioRecoveryControl()
@@ -2043,7 +2228,7 @@ private fun formatDuration(durationMs: Long): String {
     else "%d:%02d".format(minutes, seconds)
 }
 
-private object ArtworkLoader {
+internal object ArtworkLoader {
     private data class CachedArtwork(
         val bitmap: Bitmap,
         val requestedWidth: Int,

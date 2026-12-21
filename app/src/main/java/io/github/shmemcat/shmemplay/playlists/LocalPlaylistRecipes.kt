@@ -50,6 +50,11 @@ class LocalPlaylistRecipes(context: Context) {
         evaluated.remove(id)
     }
 
+    fun replaceAll(recipes: List<LocalPlaylistRecipe>) = synchronized(storageLock) {
+        write(recipes)
+        evaluated.clear()
+    }
+
     fun renameSource(before: String, after: String) = synchronized(storageLock) {
         write(load().map { it.copy(rule = NestedPlaylistRules.replaceSource(it.rule, before, after)) })
     }
@@ -107,6 +112,34 @@ class LocalPlaylistRecipes(context: Context) {
 
     companion object {
         private val storageLock = Any()
+
+        fun encodeRecipesJson(recipes: List<LocalPlaylistRecipe>): JSONArray {
+            val array = JSONArray()
+            recipes.forEach {
+                array.put(
+                    JSONObject()
+                        .put("id", it.id)
+                        .put("name", it.name)
+                        .put("live", it.live)
+                        .put("excludeDuplicates", it.excludeDuplicates)
+                        .put("rule", encodeRule(it.rule)),
+                )
+            }
+            return array
+        }
+
+        fun decodeRecipesJson(array: JSONArray): List<LocalPlaylistRecipe> =
+            List(array.length()) { index ->
+                array.getJSONObject(index).let {
+                    LocalPlaylistRecipe(
+                        id = it.getString("id"),
+                        name = it.getString("name"),
+                        rule = decodeRule(it.getJSONObject("rule")),
+                        live = it.optBoolean("live", true),
+                        excludeDuplicates = it.optBoolean("excludeDuplicates", false),
+                    )
+                }
+            }
 
         fun encodeRule(rule: PlaylistRuleNode): JSONObject = when (rule) {
             is PlaylistRuleNode.Membership -> JSONObject().put("source", rule.source).put("present", rule.present)

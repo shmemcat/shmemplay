@@ -67,9 +67,13 @@ object Artists {
     private val spacedSlash = Regex("\\s+/\\s+")
 }
 
-/** Artists and genres are read together so a library scan opens each audio file only once. */
+/** Artists, genres, and ReplayGain are read together so a library scan opens each audio file only once. */
 object AudioTextTags {
-    data class Values(val artists: List<String> = emptyList(), val genres: List<String> = emptyList())
+    data class Values(
+        val artists: List<String> = emptyList(),
+        val genres: List<String> = emptyList(),
+        val replayGain: ReplayGainData = ReplayGainData(),
+    )
     private const val MAX_TAG = 16 * 1024 * 1024
 
     fun read(input: InputStream): Values {
@@ -111,6 +115,7 @@ object AudioTextTags {
         }
         val values = mutableListOf<String>()
         val artists = mutableListOf<String>()
+        val rg = ReplayGainParser.Builder()
         val header = ByteArray(if (version == 2) 6 else 10)
         while (remaining >= header.size) {
             data.readFully(header)
@@ -127,7 +132,7 @@ object AudioTextTags {
             }
             require(length >= 0 && length <= remaining)
             if (length == 0) continue
-            if (id in setOf("TCON", "TCO", "TPE1", "TP1")) {
+            if (id in setOf("TCON", "TCO", "TPE1", "TP1", "TXXX", "TXX")) {
                 val format = if (version == 2) 0 else header[9].toInt() and 255
                 val unsupported = if (version == 3) format and 0xc0 else format and 0x0c
                 if (unsupported == 0) {
@@ -136,22 +141,93 @@ object AudioTextTags {
                     var start = if ((version == 3 && format and 0x20 != 0) || (version == 4 && format and 0x40 != 0)) 1 else 0
                     if (version == 4 && format and 1 != 0) start += 4
                     if (start < payload.size) {
-                        val encoding = when (payload[start].toInt()) {
-                            0 -> Charsets.ISO_8859_1
-                            1 -> Charsets.UTF_16
-                            2 -> Charsets.UTF_16BE
-                            3 -> Charsets.UTF_8
-                            else -> error("Unknown text encoding")
+                        val encByte = payload[start].toInt() and 0xFF
+                        if (id == "TXXX" || id == "TXX") {
+                            if (encByte in 0..3) {
+                                val pair = decodeTxxx(payload, start + 1, encByte)
+                                if (pair != null) rg.accept(pair.first, pair.second)
+                            }
+                        } else {
+                            val encoding = when (encByte) {
+                                0 -> Charsets.ISO_8859_1
+                                1 -> Charsets.UTF_16
+                                2 -> Charsets.UTF_16BE
+                                3 -> Charsets.UTF_8
+                                else -> error("Unknown text encoding")
+                            }
+                            val text = String(payload, start + 1, payload.size - start - 1, encoding)
+                            if (id == "TPE1" || id == "TP1") artists += Artists.split(text)
+                            else Genres.split(text).forEach { value -> values += id3Genres(value) }
                         }
-                        val text = String(payload, start + 1, payload.size - start - 1, encoding)
-                        if (id == "TPE1" || id == "TP1") artists += Artists.split(text)
-                        else Genres.split(text).forEach { value -> values += id3Genres(value) }
                     }
                 } else skipFully(data, length)
             } else skipFully(data, length)
             remaining -= length
         }
-        return Values(Artists.split(artists.joinToString(";")), Genres.split(values.joinToString(";")))
+        return Values(
+            artists = Artists.split(artists.joinToString(";")),
+            genres = Genres.split(values.joinToString(";")),
+            replayGain = rg.build(),
+        )
+    }
+
+    private fun decodeTxxx(payload: ByteArray, offset: Int, encByte: Int): Pair<String, String>? {
+        if (offset >= payload.size) return null
+        val wide = encByte == 1 || encByte == 2
+        val sepIndex = if (wide) {
+            var i = offset
+            var found = -1
+            while (i + 1 < payload.size) {
+                if (payload[i] == 0.toByte() && payload[i + 1] == 0.toByte()) {
+                    found = i
+                    break
+                }
+                i += 2
+            }
+            found
+        } else {
+            var found = -1
+            for (i in offset until payload.size) {
+                if (payload[i] == 0.toByte()) {
+                    found = i
+                    break
+                }
+            }
+            found
+        }
+        if (sepIndex < 0) return null
+        val valueStart = sepIndex + if (wide) 2 else 1
+        if (valueStart > payload.size) return null
+        val (descCharset, inheritedUtf16) = resolveTxxxCharset(payload, offset, sepIndex, encByte, null)
+        val (valCharset, _) = resolveTxxxCharset(payload, valueStart, payload.size, encByte, inheritedUtf16)
+        val desc = String(payload, offset, sepIndex - offset, descCharset).trim('\u0000', '\uFEFF', ' ')
+        val value = String(payload, valueStart, payload.size - valueStart, valCharset).trim('\u0000', '\uFEFF', ' ')
+        return if (desc.isNotEmpty() && value.isNotEmpty()) desc to value else null
+    }
+
+    private fun resolveTxxxCharset(
+        payload: ByteArray,
+        start: Int,
+        end: Int,
+        encByte: Int,
+        fallbackUtf16: java.nio.charset.Charset?,
+    ): Pair<java.nio.charset.Charset, java.nio.charset.Charset?> = when (encByte) {
+        0 -> Charsets.ISO_8859_1 to null
+        2 -> Charsets.UTF_16BE to Charsets.UTF_16BE
+        3 -> Charsets.UTF_8 to null
+        else -> {
+            if (end - start >= 2) {
+                val b0 = payload[start].toInt() and 0xFF
+                val b1 = payload[start + 1].toInt() and 0xFF
+                when {
+                    b0 == 0xFF && b1 == 0xFE -> Charsets.UTF_16LE to Charsets.UTF_16LE
+                    b0 == 0xFE && b1 == 0xFF -> Charsets.UTF_16BE to Charsets.UTF_16BE
+                    else -> (fallbackUtf16 ?: Charsets.UTF_16BE) to fallbackUtf16
+                }
+            } else {
+                (fallbackUtf16 ?: Charsets.UTF_16BE) to fallbackUtf16
+            }
+        }
     }
 
     private fun flac(data: DataInputStream): Values {
@@ -213,12 +289,24 @@ object AudioTextTags {
         require(count in 0..(buffer.remaining() / 4))
         val values = mutableListOf<String>()
         val artists = mutableListOf<String>()
+        val rg = ReplayGainParser.Builder()
         repeat(count) {
             val comment = string()
-            if (comment.substringBefore('=').equals("GENRE", true) && '=' in comment) values += comment.substringAfter('=')
-            if (comment.substringBefore('=').equals("ARTIST", true) && '=' in comment) artists += comment.substringAfter('=')
+            if ('=' in comment) {
+                val key = comment.substringBefore('=')
+                val value = comment.substringAfter('=')
+                when {
+                    key.equals("GENRE", true) -> values += value
+                    key.equals("ARTIST", true) -> artists += value
+                    else -> rg.accept(key, value)
+                }
+            }
         }
-        return Values(Artists.split(artists.joinToString(";")), Genres.split(values.joinToString(";")))
+        return Values(
+            artists = Artists.split(artists.joinToString(";")),
+            genres = Genres.split(values.joinToString(";")),
+            replayGain = rg.build(),
+        )
     }
 
     private fun unsync(bytes: ByteArray): ByteArray {

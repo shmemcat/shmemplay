@@ -236,6 +236,16 @@ internal fun SongInfoDialog(
                         Text("${counts.playCount} plays · ${counts.skipCount} early skips")
                     }
                 }
+                track.replayGain?.takeIf { it.hasAny }?.let { rg ->
+                    Column {
+                        Text("ReplayGain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        val parts = buildList {
+                            rg.trackGainDb?.let { add(String.format(java.util.Locale.US, "Track: %+.2f dB", it)) }
+                            rg.albumGainDb?.let { add(String.format(java.util.Locale.US, "Album: %+.2f dB", it)) }
+                        }
+                        Text(parts.joinToString(" · "))
+                    }
+                }
                 listOf("Album artist", "Composer", "Lyricist", "Track number", "Disc number", "Year", "Embedded lyrics").forEach { label ->
                     Column {
                         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)

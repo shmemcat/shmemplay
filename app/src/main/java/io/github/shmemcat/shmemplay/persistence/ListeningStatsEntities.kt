@@ -209,4 +209,30 @@ interface ListeningStatsDao {
 
     @Query("DELETE FROM track_skip_stats WHERE track_key = :trackKey")
     suspend fun resetTrackSkips(trackKey: String)
+
+    @Query("SELECT * FROM track_skip_stats")
+    suspend fun getAllSkips(): List<TrackSkipStatEntity>
+
+    @Query("SELECT * FROM track_monthly_plays")
+    suspend fun getAllMonthlyPlays(): List<TrackMonthlyPlayEntity>
+
+    @Query("DELETE FROM track_monthly_plays")
+    suspend fun deleteAllMonthlyPlays()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSkips(entities: List<TrackSkipStatEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMonthlyPlays(entities: List<TrackMonthlyPlayEntity>)
+
+    @Transaction
+    suspend fun replaceAll(
+        monthlyPlays: List<TrackMonthlyPlayEntity>,
+        skips: List<TrackSkipStatEntity>,
+    ) {
+        deleteAllMonthlyPlays()
+        resetAllSkips()
+        if (monthlyPlays.isNotEmpty()) insertMonthlyPlays(monthlyPlays)
+        if (skips.isNotEmpty()) insertSkips(skips)
+    }
 }

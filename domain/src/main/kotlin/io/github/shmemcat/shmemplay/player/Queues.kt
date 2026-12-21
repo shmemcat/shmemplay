@@ -57,6 +57,49 @@ data class MusicQueue(
         )
     }
 
+    /**
+     * Applies Standard, Album, or Smart shuffle while anchoring the currently playing track first.
+     * Preserves originalOrder even when switching between shuffle modes so unshuffle restores source order.
+     */
+    fun shuffledWith(
+        mode: ShuffleMode,
+        playCounts: Map<String, Int> = emptyMap(),
+        random: Random = Random.Default,
+    ): MusicQueue {
+        val preservedOrigin = if (policy.shuffle) originalOrder else entries.map { it.id }
+        val byId = entries.associateBy { it.id }
+        val baseEntries = if (mode == ShuffleMode.ALBUM && policy.shuffle) {
+            preservedOrigin.mapNotNull(byId::get)
+        } else {
+            entries
+        }
+        val currentIdx = baseEntries.indexOfFirst { it.id == currentId }
+        val currentEntry = if (currentIdx >= 0) listOf(baseEntries[currentIdx]) else emptyList()
+        val ordered = if (mode == ShuffleMode.ALBUM && currentIdx >= 0) {
+            val currentTrack = baseEntries[currentIdx]
+            val currentAlbumKey = ShuffleStrategies.albumGroupKey(currentTrack)
+            val isKnownAlbum = !currentAlbumKey.startsWith("unknown:")
+            if (isKnownAlbum) {
+                val tailSameAlbum = baseEntries.drop(currentIdx + 1)
+                    .filter { ShuffleStrategies.albumGroupKey(it) == currentAlbumKey }
+                val tailIds = tailSameAlbum.mapTo(hashSetOf()) { it.id }
+                val others = baseEntries.filter { it.id != currentId && it.id !in tailIds }
+                currentEntry + tailSameAlbum + ShuffleStrategies.albumShuffle(others, random)
+            } else {
+                val remaining = baseEntries.filter { it.id != currentId }
+                currentEntry + ShuffleStrategies.albumShuffle(remaining, random)
+            }
+        } else {
+            val remaining = baseEntries.filter { it.id != currentId }
+            currentEntry + ShuffleStrategies.shuffle(remaining, mode, playCounts, random)
+        }
+        return copy(
+            originalOrder = preservedOrigin,
+            entries = ordered,
+            policy = policy.copy(shuffle = true),
+        )
+    }
+
     /** Moving a block reconciles both orders; unshuffle cannot lose additions or resurrect removals. */
     fun insert(tracks: List<QueueTrack>, afterCurrent: Boolean): MusicQueue {
         val unique = tracks.distinctBy { it.id }
@@ -121,6 +164,41 @@ data class QueueBook(
         val entries = tracks.distinctBy { it.id }
         if (entries.isEmpty()) return this
         return create(id, name, entries, entries.random(random).id, shuffle = true, random = random)
+    }
+
+    /** Creates a shuffled queue using Standard, Album, or Smart shuffle while preserving originalOrder for unshuffle. */
+    fun createShuffledWith(
+        id: String,
+        name: String,
+        tracks: List<QueueTrack>,
+        mode: ShuffleMode,
+        playCounts: Map<String, Int> = emptyMap(),
+        random: Random = Random.Default,
+        sourceOrder: List<String>? = null,
+    ): QueueBook {
+        if (mode == ShuffleMode.STANDARD) return createShuffled(id, name, tracks, random)
+        require(queues.none { it.id == id })
+        val entries = tracks.distinctBy { it.id }.toList()
+        if (entries.isEmpty()) return this
+        val shuffledEntries = ShuffleStrategies.shuffle(entries, mode, playCounts, random)
+        val entryIds = entries.mapTo(hashSetOf()) { it.id }
+        val preservedOrder = sourceOrder
+            ?.distinct()
+            ?.filter { it in entryIds }
+            ?.takeIf { it.size == entries.size }
+            ?: entries.map { it.id }
+        val inherited = queues.maxByOrNull { it.created }?.policy ?: QueuePolicy()
+        val queue = MusicQueue(
+            id = id,
+            name = name.ifBlank { "Queue $nextCreation" },
+            created = nextCreation,
+            entries = shuffledEntries,
+            currentId = shuffledEntries.first().id,
+            positionMs = 0,
+            policy = inherited.copy(shuffle = true),
+            originalOrder = preservedOrder,
+        )
+        return copy(queues = queues + queue, viewedId = id, activeId = id, nextCreation = nextCreation + 1)
     }
     fun activate(id: String, entryId: String? = null): QueueBook {
         val q = queues.firstOrNull { it.id == id } ?: return this

@@ -117,6 +117,82 @@ class SafPlaylistTreeService(context: Context) {
         check(!documentExists(document.uri)) { "playlist-delete-verification-failed" }
     }
 
+    /**
+     * Reads an optional non-playlist sidecar file (such as shmemplay-recipes.json) directly inside the tree.
+     * Returns null when the file does not exist.
+     */
+    fun readSidecarFile(treeUri: Uri, fileName: String): Result<ByteArray?> = runCatching {
+        require(fileName.isNotBlank() && '/' !in fileName && '\\' !in fileName && !fileName.isPlaylistName()) {
+            "invalid-sidecar-name"
+        }
+        val uri = findDirectChildByName(treeUri, fileName) ?: return@runCatching null
+        resolver.openInputStream(uri)?.use { input ->
+            val output = java.io.ByteArrayOutputStream(8 * 1024)
+            val buffer = ByteArray(8 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(output.size() + count <= MAX_SIDECAR_BYTES) { "sidecar-too-large" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        } ?: error("sidecar-input-unavailable")
+    }
+
+    /**
+     * Writes and verifies a non-playlist sidecar file (such as shmemplay-recipes.json) inside the playlist folder.
+     */
+    fun writeSidecarFile(treeUri: Uri, fileName: String, bytes: ByteArray): Result<Unit> = runCatching {
+        require(fileName.isNotBlank() && '/' !in fileName && '\\' !in fileName && !fileName.isPlaylistName()) {
+            "invalid-sidecar-name"
+        }
+        check(bytes.size <= MAX_SIDECAR_BYTES) { "sidecar-too-large" }
+        val existing = findDirectChildByName(treeUri, fileName)
+        val targetUri = existing ?: run {
+            val parent = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri),
+            )
+            DocumentsContract.createDocument(resolver, parent, "application/json", fileName)
+                ?: error("sidecar-create-failed")
+        }
+        resolver.openOutputStream(targetUri, "rwt")?.use { output ->
+            output.write(bytes)
+            output.flush()
+        } ?: error("sidecar-output-unavailable")
+        val reread = resolver.openInputStream(targetUri)?.use { input ->
+            val output = java.io.ByteArrayOutputStream(bytes.size.coerceAtLeast(1024))
+            val buffer = ByteArray(8 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(output.size() + count <= MAX_SIDECAR_BYTES) { "sidecar-too-large" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        } ?: error("sidecar-verify-failed")
+        check(reread.contentEquals(bytes)) { "sidecar-verification-mismatch" }
+    }
+
+    private fun findDirectChildByName(treeUri: Uri, fileName: String): Uri? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        return resolver.query(childrenUri, PROJECTION, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(nameColumn) ?: continue
+                if (name.equals(fileName, ignoreCase = true)) {
+                    val docId = cursor.getString(idColumn) ?: continue
+                    return@use DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                }
+            }
+            null
+        }
+    }
+
     /** Probe a disposable document so capability checks cannot alter the user's playlists. */
     fun testDisposableCapabilities(treeUri: Uri): ProviderCapabilityReport {
         val results = linkedMapOf<Capability, CapabilityResult>()
@@ -290,6 +366,7 @@ class SafPlaylistTreeService(context: Context) {
 
     private companion object {
         const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
+        const val MAX_SIDECAR_BYTES = 4 * 1024 * 1024
         val PROJECTION = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,

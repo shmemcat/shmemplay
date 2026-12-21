@@ -1,7 +1,17 @@
 package io.github.shmemcat.shmemplay.ui
 
+import android.util.Size
 import android.widget.Toast
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -63,11 +73,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import io.github.shmemcat.shmemplay.R
+import io.github.shmemcat.shmemplay.player.AppearanceSettings
+import io.github.shmemcat.shmemplay.player.ListeningStatsRepository
 import io.github.shmemcat.shmemplay.player.MusicQueue
 import io.github.shmemcat.shmemplay.player.PlayerRepository
 import io.github.shmemcat.shmemplay.player.PlayerUiState
 import io.github.shmemcat.shmemplay.player.QueueEnd
 import io.github.shmemcat.shmemplay.player.QueueTrack
+import io.github.shmemcat.shmemplay.player.ShuffleMode
+import io.github.shmemcat.shmemplay.player.ShuffleStrategies
 import io.github.shmemcat.shmemplay.player.SongEnd
 import io.github.shmemcat.shmemplay.player.toLibraryTrack
 import io.github.shmemcat.shmemplay.tracks.LibraryTrack
@@ -99,11 +113,22 @@ internal fun NowPlayingScreen(
     onPlaylist: (LibraryTrack) -> Unit,
 ) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val q = state.book.active
     val current = q?.current
     var options by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     var policy by remember { mutableStateOf(false) }
+    var shuffleMenuExpanded by remember { mutableStateOf(false) }
+    val appearanceStore = remember(appContext) { AppearanceSettings(appContext) }
+    var tintEnabled by remember(appearanceStore) { mutableStateOf(appearanceStore.load().tintNowPlayingFromArtwork) }
+    DisposableEffect(appearanceStore) {
+        val unregister = appearanceStore.observe { prefs -> tintEnabled = prefs.tintNowPlayingFromArtwork }
+        onDispose(unregister)
+    }
+    val playTotals by remember(appContext) {
+        runCatching { ListeningStatsRepository.get(appContext).observeAllTimePlayTotals() }.getOrNull()
+    }?.collectAsState(initial = emptyMap()) ?: remember { mutableStateOf(emptyMap<String, Int>()) }
     if (q == null || current == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
@@ -115,7 +140,38 @@ internal fun NowPlayingScreen(
         return
     }
     val track = remember(current) { current.toLibraryTrack() }
-    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+    val extractedTint by produceState<Color?>(null, tintEnabled, track.stableId, track.albumId) {
+        if (!tintEnabled) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            val bitmap = ArtworkLoader.load(context, track, Size(96, 96)) ?: return@withContext null
+            val cacheKey = track.albumId?.let { "album:$it" } ?: track.stableId
+            withContext(Dispatchers.Default) {
+                ArtworkTintExtractor.extractTintColor(cacheKey, bitmap)
+            }
+        }
+    }
+    val isDark = isSystemInDarkTheme()
+    val targetTopTint = if (tintEnabled && extractedTint != null) {
+        extractedTint!!.copy(alpha = if (isDark) 0.18f else 0.12f)
+    } else {
+        Color.Transparent
+    }
+    val targetBottomTint = if (tintEnabled && extractedTint != null) {
+        extractedTint!!.copy(alpha = if (isDark) 0.04f else 0.02f)
+    } else {
+        Color.Transparent
+    }
+    val animatedTopTint by animateColorAsState(targetValue = targetTopTint, animationSpec = tween(450), label = "nowPlayingTopTint")
+    val animatedBottomTint by animateColorAsState(targetValue = targetBottomTint, animationSpec = tween(450), label = "nowPlayingBottomTint")
+    val surfaceBackgroundModifier = if (tintEnabled) {
+        Modifier.background(Brush.verticalGradient(listOf(animatedTopTint, animatedBottomTint)))
+    } else {
+        Modifier
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().then(surfaceBackgroundModifier).padding(horizontal = 16.dp)) {
         val compact = maxWidth > maxHeight
         val compactArtSize = minOf(maxHeight, maxWidth * .32f) * .94f
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -164,20 +220,69 @@ internal fun NowPlayingScreen(
                     PlayerButton(R.drawable.ic_list_plus, "Add/remove from playlists") { onPlaylist(track) }
                     PlayerButton(R.drawable.ic_ellipsis, "Song options") { options = true }
                     PlayerButton(R.drawable.ic_repeat, "Song and queue end behavior") { policy = true }
-                    IconButton(onClick = {
-                        repository.shuffle(q.id)
-                        Toast.makeText(
-                            context,
-                            if (q.policy.shuffle) "Shuffle off" else "Shuffle on",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }) {
-                        Icon(
-                            painterResource(R.drawable.ic_shuffle),
-                            if (q.policy.shuffle) "Turn shuffle off" else "Turn shuffle on",
-                            Modifier.size(25.dp),
-                            tint = if (q.policy.shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    val canAlbumShuffleQueue = remember(q.entries) { ShuffleStrategies.canAlbumShuffle(q.entries) }
+                    val canSmartShuffleQueue = q.entries.size >= 2
+                    Box {
+                        IconButton(onClick = { shuffleMenuExpanded = true }) {
+                            Icon(
+                                painterResource(R.drawable.ic_shuffle),
+                                if (q.policy.shuffle) "Shuffle options (on)" else "Shuffle options",
+                                Modifier.size(25.dp),
+                                tint = if (q.policy.shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = shuffleMenuExpanded,
+                            onDismissRequest = { shuffleMenuExpanded = false },
+                        ) {
+                            if (q.policy.shuffle) {
+                                DropdownMenuItem(
+                                    text = { Text("Turn shuffle off") },
+                                    onClick = {
+                                        shuffleMenuExpanded = false
+                                        repository.unshuffle(q.id)
+                                        Toast.makeText(context, "Shuffle off", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text(if (q.policy.shuffle) "Reshuffle" else "Shuffle") },
+                                onClick = {
+                                    shuffleMenuExpanded = false
+                                    repository.shuffleWithMode(q.id, ShuffleMode.STANDARD)
+                                    Toast.makeText(context, "Shuffle on", Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                            if (canAlbumShuffleQueue) {
+                                DropdownMenuItem(
+                                    text = { Text("Shuffle albums") },
+                                    onClick = {
+                                        shuffleMenuExpanded = false
+                                        repository.shuffleWithMode(q.id, ShuffleMode.ALBUM)
+                                        Toast.makeText(context, "Album shuffle on", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                            if (canSmartShuffleQueue) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("Smart shuffle")
+                                            Text(
+                                                "Artist-spaced · least played",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        shuffleMenuExpanded = false
+                                        repository.shuffleWithMode(q.id, ShuffleMode.SMART, playTotals)
+                                        Toast.makeText(context, "Smart shuffle on", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 NowPlayingPositionSlider(

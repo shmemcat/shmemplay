@@ -33,6 +33,12 @@ data class TrackListeningCounts(
     val skipCount: Int,
 )
 
+data class ListeningStatsBackupSnapshot(
+    val monthlyPlays: List<TrackMonthlyPlayEntity>,
+    val skips: List<TrackSkipStatEntity>,
+    val skipCounterSinceEpochMs: Long?,
+)
+
 class ListeningStatsRepository internal constructor(
     private val dao: ListeningStatsDao,
     context: Context,
@@ -106,6 +112,24 @@ class ListeningStatsRepository internal constructor(
 
     suspend fun resetTrackSkips(trackKey: String) {
         dao.resetTrackSkips(trackKey)
+    }
+
+    suspend fun exportSnapshot(): ListeningStatsBackupSnapshot = ListeningStatsBackupSnapshot(
+        monthlyPlays = dao.getAllMonthlyPlays(),
+        skips = dao.getAllSkips(),
+        skipCounterSinceEpochMs = loadSkipCounterSince(),
+    )
+
+    suspend fun restoreSnapshot(snapshot: ListeningStatsBackupSnapshot) {
+        dao.replaceAll(snapshot.monthlyPlays, snapshot.skips)
+        val editor = prefs.edit()
+        if (snapshot.skipCounterSinceEpochMs != null && snapshot.skipCounterSinceEpochMs > 0L) {
+            editor.putLong(KEY_SKIP_COUNTER_SINCE, snapshot.skipCounterSinceEpochMs)
+        } else {
+            editor.remove(KEY_SKIP_COUNTER_SINCE)
+        }
+        editor.apply()
+        mutableSkipCounterSince.value = snapshot.skipCounterSinceEpochMs?.takeIf { it > 0L }
     }
 
     companion object {
