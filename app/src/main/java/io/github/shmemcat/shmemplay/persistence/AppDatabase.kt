@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TrackSkipStatEntity::class,
         TrackMonthlyPlayEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -34,7 +34,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     // This filename is a persistence key; changing it would disconnect aliases and recovery journals.
                     "shmemplaylist.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }
@@ -144,6 +144,21 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_track_monthly_plays_track_key` " +
                         "ON `track_monthly_plays` (`track_key`)",
+                )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `track_skip_stats` ADD COLUMN `first_half_skip_count` INTEGER NOT NULL DEFAULT 0",
+                )
+                db.execSQL(
+                    "UPDATE `track_skip_stats` SET `first_half_skip_count` = `skip_count`",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_track_skip_stats_first_half_skip_count` " +
+                        "ON `track_skip_stats` (`first_half_skip_count`)",
                 )
             }
         }

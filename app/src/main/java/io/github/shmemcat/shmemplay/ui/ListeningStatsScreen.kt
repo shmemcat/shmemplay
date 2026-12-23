@@ -88,6 +88,11 @@ private enum class StatsPeriodMode(val label: String) {
     ALL_TIME("All time"),
 }
 
+private enum class SkipFilterMode(val label: String) {
+    FIRST_HALF("First half (<50%)"),
+    EARLY("Within 10s"),
+}
+
 @Composable
 internal fun ListeningStatsScreen(
     tracks: List<LibraryTrack>,
@@ -110,6 +115,7 @@ internal fun ListeningStatsScreen(
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var periodModeName by rememberSaveable { mutableStateOf(StatsPeriodMode.MONTH.name) }
+    var skipFilterModeName by rememberSaveable { mutableStateOf(SkipFilterMode.FIRST_HALF.name) }
     var selectedYearMonth by rememberSaveable { mutableIntStateOf(currentYmCode) }
     var selectedYear by rememberSaveable { mutableIntStateOf(nowMonth.year) }
     var expandArtists by rememberSaveable(periodModeName, selectedYearMonth, selectedYear) { mutableStateOf(false) }
@@ -118,6 +124,7 @@ internal fun ListeningStatsScreen(
     var songOptionsTrack by remember { mutableStateOf<LibraryTrack?>(null) }
 
     val periodMode = StatsPeriodMode.valueOf(periodModeName)
+    val skipFilterMode = SkipFilterMode.valueOf(skipFilterModeName)
     val libraryByKey by produceState<Map<String, LibraryTrack>>(emptyMap(), tracks) {
         value = withContext(Dispatchers.Default) {
             tracks.associateBy { it.listeningTrackKey().lowercase(Locale.ROOT) }
@@ -164,6 +171,7 @@ internal fun ListeningStatsScreen(
 
     val latestTracks by rememberUpdatedState(tracks)
     val latestPlaylists by rememberUpdatedState(playlists)
+    val latestSkipFilterMode by rememberUpdatedState(skipFilterMode)
 
     val exportSkipsCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv"),
@@ -171,11 +179,25 @@ internal fun ListeningStatsScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         val currentTracks = latestTracks
         val currentPlaylists = latestPlaylists
+        val currentFilterMode = latestSkipFilterMode
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     // Query Room directly so Activity recreation during the system file picker never exports 0 rows.
-                    val freshSkipped = statsRepo.observeMostSkipped().first()
+                    val freshSkipped = statsRepo.observeMostSkipped().first().let { list ->
+                        when (currentFilterMode) {
+                            SkipFilterMode.FIRST_HALF -> list.sortedWith(
+                                compareByDescending<TrackSkipStatEntity> { it.firstHalfSkipCount }
+                                    .thenByDescending { it.skipCount }
+                                    .thenByDescending { it.lastSkippedAtEpochMs },
+                            )
+                            SkipFilterMode.EARLY -> list.sortedWith(
+                                compareByDescending<TrackSkipStatEntity> { it.skipCount }
+                                    .thenByDescending { it.firstHalfSkipCount }
+                                    .thenByDescending { it.lastSkippedAtEpochMs },
+                            )
+                        }
+                    }
                     val freshPlays = statsRepo.observeAllTimePlayTotals().first()
                     val freshLibraryByKey = currentTracks.associateBy {
                         it.listeningTrackKey().lowercase(Locale.ROOT)
@@ -207,7 +229,8 @@ internal fun ListeningStatsScreen(
                             ?: canonicalPath.substringAfterLast('/', "")
                         SkippedTrackCsvRow(
                             rank = index + 1,
-                            skipCount = entity.skipCount,
+                            earlySkipCount = entity.skipCount,
+                            firstHalfSkipCount = entity.firstHalfSkipCount,
                             playCount = freshPlays[entity.trackKey] ?: 0,
                             title = live?.title ?: entity.title,
                             artist = live?.artist ?: entity.artist,
@@ -394,7 +417,26 @@ internal fun ListeningStatsScreen(
                 }
             }
         } else {
-            val totalSkips = remember(mostSkipped) { mostSkipped.sumOf { it.skipCount } }
+            val totalEarlySkips = remember(mostSkipped) { mostSkipped.sumOf { it.skipCount } }
+            val totalFirstHalfSkips = remember(mostSkipped) { mostSkipped.sumOf { it.firstHalfSkipCount } }
+            val displayedSkips = remember(mostSkipped, skipFilterMode) {
+                when (skipFilterMode) {
+                    SkipFilterMode.FIRST_HALF -> mostSkipped
+                        .filter { it.firstHalfSkipCount > 0 }
+                        .sortedWith(
+                            compareByDescending<TrackSkipStatEntity> { it.firstHalfSkipCount }
+                                .thenByDescending { it.skipCount }
+                                .thenByDescending { it.lastSkippedAtEpochMs },
+                        )
+                    SkipFilterMode.EARLY -> mostSkipped
+                        .filter { it.skipCount > 0 }
+                        .sortedWith(
+                            compareByDescending<TrackSkipStatEntity> { it.skipCount }
+                                .thenByDescending { it.firstHalfSkipCount }
+                                .thenByDescending { it.lastSkippedAtEpochMs },
+                        )
+                }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding).navigationBarsPadding(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
@@ -402,11 +444,14 @@ internal fun ListeningStatsScreen(
             ) {
                 item(key = "skip-odometer") {
                     SkipOdometerCard(
-                        totalSkips = totalSkips,
-                        skippedSongsCount = mostSkipped.size,
+                        filterMode = skipFilterMode,
+                        totalEarlySkips = totalEarlySkips,
+                        totalFirstHalfSkips = totalFirstHalfSkips,
+                        skippedSongsCount = displayedSkips.size,
                         countingSinceEpochMs = skipCounterSince,
                         canExport = mostSkipped.isNotEmpty(),
                         canReset = mostSkipped.isNotEmpty() || skipCounterSince != null,
+                        onSelectFilterMode = { skipFilterModeName = it.name },
                         onExportCsv = {
                             exportSkipsCsvLauncher.launch("shmemplay-skips-${LocalDate.now()}.csv")
                         },
@@ -414,7 +459,7 @@ internal fun ListeningStatsScreen(
                     )
                 }
 
-                if (mostSkipped.isEmpty()) {
+                if (displayedSkips.isEmpty()) {
                     item(key = "skips-empty") {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -422,7 +467,12 @@ internal fun ListeningStatsScreen(
                             tonalElevation = 1.dp,
                         ) {
                             Text(
-                                text = "No early skips recorded yet.\nSongs you hit Next on within the first 10 seconds will show up here, sorted from most skipped.",
+                                text = when (skipFilterMode) {
+                                    SkipFilterMode.FIRST_HALF ->
+                                        "No first-half skips recorded yet.\nSongs you hit Next on before halfway (<50%, including ≤10s) will show up here, sorted from most skipped."
+                                    SkipFilterMode.EARLY ->
+                                        "No within-10s skips recorded yet.\nSongs you hit Next on within the first 10 seconds will show up here, sorted from most skipped."
+                                },
                                 modifier = Modifier.padding(20.dp),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -431,12 +481,13 @@ internal fun ListeningStatsScreen(
                         }
                     }
                 } else {
-                    itemsIndexed(mostSkipped, key = { _, row -> "skip:${row.trackKey}" }) { index, row ->
+                    itemsIndexed(displayedSkips, key = { _, row -> "skip:${row.trackKey}" }) { index, row ->
                         val libraryTrack = libraryByKey[row.trackKey.lowercase(Locale.ROOT)]
                         val plays = allTimePlays[row.trackKey] ?: 0
                         SkippedSongRow(
                             rank = index + 1,
                             entity = row,
+                            filterMode = skipFilterMode,
                             libraryTrack = libraryTrack,
                             allTimePlayCount = plays,
                             onPlay = if (libraryTrack != null && playerRepository != null) {
@@ -831,11 +882,14 @@ private fun RankedSongRow(
 
 @Composable
 private fun SkipOdometerCard(
-    totalSkips: Int,
+    filterMode: SkipFilterMode,
+    totalEarlySkips: Int,
+    totalFirstHalfSkips: Int,
     skippedSongsCount: Int,
     countingSinceEpochMs: Long?,
     canExport: Boolean,
     canReset: Boolean,
+    onSelectFilterMode: (SkipFilterMode) -> Unit,
     onExportCsv: () -> Unit,
     onRequestReset: () -> Unit,
 ) {
@@ -855,10 +909,22 @@ private fun SkipOdometerCard(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    "All songs skipped via Next within the first 10 seconds",
+                    "Tracks manual Next skips within 10s and within the first half (<50%, inclusive)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SkipFilterMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = filterMode == mode,
+                        onClick = { onSelectFilterMode(mode) },
+                        label = { Text(mode.label) },
+                    )
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -884,11 +950,23 @@ private fun SkipOdometerCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "${pluralize(totalSkips, "skip")} across ${pluralize(skippedSongsCount, "song")}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        when (filterMode) {
+                            SkipFilterMode.FIRST_HALF ->
+                                "${pluralize(totalFirstHalfSkips, "skip")} (<50%) across ${pluralize(skippedSongsCount, "song")}"
+                            SkipFilterMode.EARLY ->
+                                "${pluralize(totalEarlySkips, "skip")} (≤10s) across ${pluralize(skippedSongsCount, "song")}"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "$totalEarlySkips within 10s · $totalFirstHalfSkips within first half",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (countingSinceEpochMs != null) {
                     Text(
                         "Since ${formatShortDate(countingSinceEpochMs)}",
@@ -905,6 +983,7 @@ private fun SkipOdometerCard(
 private fun SkippedSongRow(
     rank: Int,
     entity: TrackSkipStatEntity,
+    filterMode: SkipFilterMode,
     libraryTrack: LibraryTrack?,
     allTimePlayCount: Int,
     onPlay: (() -> Unit)?,
@@ -954,13 +1033,19 @@ private fun SkippedSongRow(
             Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    pluralize(entity.skipCount, "skip"),
+                    when (filterMode) {
+                        SkipFilterMode.FIRST_HALF -> "${entity.firstHalfSkipCount} <50%"
+                        SkipFilterMode.EARLY -> "${entity.skipCount} ≤10s"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    pluralize(allTimePlayCount, "play"),
+                    when (filterMode) {
+                        SkipFilterMode.FIRST_HALF -> "${entity.skipCount} ≤10s · ${pluralize(allTimePlayCount, "play")}"
+                        SkipFilterMode.EARLY -> "${entity.firstHalfSkipCount} <50% · ${pluralize(allTimePlayCount, "play")}"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

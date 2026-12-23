@@ -20,17 +20,28 @@ fun LibraryTrack.listeningTrackKey(): String =
 
 interface ListeningStatsRecorder {
     suspend fun recordPlay(track: QueueTrack, listenedMs: Long, nowEpochMs: Long = System.currentTimeMillis())
-    suspend fun recordSkip(track: QueueTrack, nowEpochMs: Long = System.currentTimeMillis())
+    suspend fun recordSkip(
+        track: QueueTrack,
+        withinEarlyThreshold: Boolean = true,
+        withinFirstHalf: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    )
 }
 
 object NoOpListeningStatsRecorder : ListeningStatsRecorder {
     override suspend fun recordPlay(track: QueueTrack, listenedMs: Long, nowEpochMs: Long) = Unit
-    override suspend fun recordSkip(track: QueueTrack, nowEpochMs: Long) = Unit
+    override suspend fun recordSkip(
+        track: QueueTrack,
+        withinEarlyThreshold: Boolean,
+        withinFirstHalf: Boolean,
+        nowEpochMs: Long,
+    ) = Unit
 }
 
 data class TrackListeningCounts(
     val playCount: Int,
     val skipCount: Int,
+    val firstHalfSkipCount: Int = skipCount,
 )
 
 data class ListeningStatsBackupSnapshot(
@@ -72,13 +83,21 @@ class ListeningStatsRepository internal constructor(
         )
     }
 
-    override suspend fun recordSkip(track: QueueTrack, nowEpochMs: Long) {
+    override suspend fun recordSkip(
+        track: QueueTrack,
+        withinEarlyThreshold: Boolean,
+        withinFirstHalf: Boolean,
+        nowEpochMs: Long,
+    ) {
+        if (!withinEarlyThreshold && !withinFirstHalf) return
         dao.recordSkip(
             trackKey = ListeningTrackKey.fromQueueTrack(track),
             title = track.title,
             artist = track.artist,
             album = track.album,
             skippedAtEpochMs = nowEpochMs,
+            withinEarlyThreshold = withinEarlyThreshold,
+            withinFirstHalf = withinFirstHalf || withinEarlyThreshold,
         )
         ensureSkipCounterSince(nowEpochMs)
     }
@@ -98,9 +117,11 @@ class ListeningStatsRepository internal constructor(
 
     suspend fun getTrackCounts(track: LibraryTrack): TrackListeningCounts {
         val key = track.listeningTrackKey()
+        val skipStat = dao.getSkipStat(key)
         return TrackListeningCounts(
             playCount = dao.getPlayCount(key),
-            skipCount = dao.getSkipCount(key) ?: 0,
+            skipCount = skipStat?.skipCount ?: 0,
+            firstHalfSkipCount = skipStat?.firstHalfSkipCount ?: 0,
         )
     }
 

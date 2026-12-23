@@ -39,25 +39,33 @@ class ListeningStatsTest {
     }
 
     @Test
-    fun earlyManualNextIncludingZeroMsRapidSurfingCountsAsSkip() {
+    fun earlyManualNextIncludingZeroMsRapidSurfingCountsAsEarlyAndFirstHalfSkip() {
         val tracker = ListeningSessionTracker()
         tracker.observe("q1", songA, 0L, playing = true)
         val first = tracker.onAdvance("q1", songA, 0L, playing = true, manualNext = true, transitioned = true)
-        assertEquals(songA, first.recordedSkip)
+        assertEquals(RecordedSkipEvent(songA, withinEarlyThreshold = true, withinFirstHalf = true), first.recordedSkip)
         assertNull(first.recordedPlay)
 
         tracker.observe("q1", songB, 0L, playing = true)
         tracker.observe("q1", songB, 1_500L, playing = true)
         val second = tracker.onAdvance("q1", songB, 10_000L, playing = true, manualNext = true, transitioned = true)
-        assertEquals(songB, second.recordedSkip)
+        assertEquals(RecordedSkipEvent(songB, withinEarlyThreshold = true, withinFirstHalf = true), second.recordedSkip)
     }
 
     @Test
-    fun manualNextAfterTenSecondsOrWithoutTransitionDoesNotCountAsSkip() {
+    fun manualNextBetweenTenSecondsAndHalfCountsAsFirstHalfSkipOnly() {
         val tracker = ListeningSessionTracker()
         tracker.observe("q1", songA, 0L, playing = true)
         val afterTen = tracker.onAdvance("q1", songA, 10_001L, playing = true, manualNext = true, transitioned = true)
-        assertNull(afterTen.recordedSkip)
+        assertEquals(RecordedSkipEvent(songA, withinEarlyThreshold = false, withinFirstHalf = true), afterTen.recordedSkip)
+
+        tracker.observe("q1", songA, 0L, playing = true)
+        val justBeforeHalf = tracker.onAdvance("q1", songA, 49_999L, playing = true, manualNext = true, transitioned = true)
+        assertEquals(RecordedSkipEvent(songA, withinEarlyThreshold = false, withinFirstHalf = true), justBeforeHalf.recordedSkip)
+
+        tracker.observe("q1", songA, 0L, playing = true)
+        val atHalf = tracker.onAdvance("q1", songA, 50_000L, playing = true, manualNext = true, transitioned = true)
+        assertNull(atHalf.recordedSkip)
 
         tracker.observe("q1", songB, 0L, playing = true)
         val noTransition = tracker.onAdvance("q1", songB, 2_000L, playing = true, manualNext = true, transitioned = false)
@@ -73,28 +81,63 @@ class ListeningStatsTest {
     }
 
     @Test
-    fun seekingBackToStartAfterExtendedListeningDoesNotCountAsEarlySkip() {
+    fun seekingBackToStartAfterExtendedListeningRespectsBothSkipThresholds() {
         val tracker = ListeningSessionTracker()
         tracker.observe("q1", songA, 0L, playing = true)
         var pos = 0L
-        // Listen for 30s (below 65% play threshold, well above 10s skip threshold).
+        // Listen for 30s of a 100s song (above 10s early threshold, still below 50% halfway).
         repeat(30) {
             pos += 1_000L
             assertNull(tracker.observe("q1", songA, pos, playing = true))
         }
-        // Seek back to 3s and hit Next.
+        // Seek back to 3s and hit Next: should NOT count as <=10s, but still counts as <50%.
         tracker.observe("q1", songA, 3_000L, playing = true)
         val outcome = tracker.onAdvance("q1", songA, 4_000L, playing = true, manualNext = true, transitioned = true)
-        assertNull(outcome.recordedSkip)
+        assertEquals(RecordedSkipEvent(songA, withinEarlyThreshold = false, withinFirstHalf = true), outcome.recordedSkip)
+
+        // Listen for 55s of a 100s song (past 50%, below 65% play threshold), seek back to 3s, hit Next -> no skip at all.
+        tracker.observe("q1", songA, 0L, playing = true)
+        pos = 0L
+        repeat(55) {
+            pos += 1_000L
+            assertNull(tracker.observe("q1", songA, pos, playing = true))
+        }
+        tracker.observe("q1", songA, 3_000L, playing = true)
+        val pastHalfOutcome = tracker.onAdvance("q1", songA, 4_000L, playing = true, manualNext = true, transitioned = true)
+        assertNull(pastHalfOutcome.recordedSkip)
     }
 
     @Test
-    fun shortInterludePastHalfwayIsNotCountedAsEarlySkip() {
-        val interlude = songA.copy(id = "external_primary:9", durationMs = 8_000L)
+    fun shortInterludePastHalfwayIsNotCountedAsSkip() {
+        val interlude8s = songA.copy(id = "external_primary:9", durationMs = 8_000L)
+        val interlude16s = songA.copy(id = "external_primary:10", durationMs = 16_000L)
         val tracker = ListeningSessionTracker()
-        tracker.observe("q1", interlude, 0L, playing = true)
-        val outcome = tracker.onAdvance("q1", interlude, 5_000L, playing = true, manualNext = true, transitioned = true)
-        assertNull(outcome.recordedSkip)
+        tracker.observe("q1", interlude8s, 0L, playing = true)
+        assertNull(tracker.onAdvance("q1", interlude8s, 5_000L, playing = true, manualNext = true, transitioned = true).recordedSkip)
+
+        // 9s of a 16s track is past halfway (>8s) even though it's <=10s.
+        tracker.observe("q1", interlude16s, 0L, playing = true)
+        assertNull(tracker.onAdvance("q1", interlude16s, 9_000L, playing = true, manualNext = true, transitioned = true).recordedSkip)
+
+        // 3s of a 16s track is before halfway AND <=10s.
+        tracker.observe("q1", interlude16s, 0L, playing = true)
+        assertEquals(
+            RecordedSkipEvent(interlude16s, withinEarlyThreshold = true, withinFirstHalf = true),
+            tracker.onAdvance("q1", interlude16s, 3_000L, playing = true, manualNext = true, transitioned = true).recordedSkip,
+        )
+    }
+
+    @Test
+    fun unknownDurationTracksUseEarlyThresholdForInclusiveSkip() {
+        val unknown = songA.copy(id = "external_primary:11", durationMs = 0L)
+        val tracker = ListeningSessionTracker()
+        tracker.observe("q1", unknown, 0L, playing = true)
+        assertEquals(
+            RecordedSkipEvent(unknown, withinEarlyThreshold = true, withinFirstHalf = true),
+            tracker.onAdvance("q1", unknown, 5_000L, playing = true, manualNext = true, transitioned = true).recordedSkip,
+        )
+        tracker.observe("q1", unknown, 0L, playing = true)
+        assertNull(tracker.onAdvance("q1", unknown, 15_000L, playing = true, manualNext = true, transitioned = true).recordedSkip)
     }
 
     @Test
@@ -189,7 +232,8 @@ class ListeningStatsTest {
         val rows = listOf(
             SkippedTrackCsvRow(
                 rank = 1,
-                skipCount = 19,
+                earlySkipCount = 12,
+                firstHalfSkipCount = 19,
                 playCount = 0,
                 title = "Hello, \"World\"",
                 artist = "Artist One; Artist Two",
@@ -202,7 +246,8 @@ class ListeningStatsTest {
             ),
             SkippedTrackCsvRow(
                 rank = 2,
-                skipCount = 1,
+                earlySkipCount = 1,
+                firstHalfSkipCount = 3,
                 playCount = 3,
                 title = "Plain Song",
                 artist = "Solo",
@@ -217,9 +262,9 @@ class ListeningStatsTest {
 
         val csv = ListeningStatsCsv.formatSkippedTracks(rows)
         val expected = listOf(
-            "rank,skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library",
-            "1,19,0,\"Hello, \"\"World\"\"\",Artist One; Artist Two,\"Album\nLine2\",01 Hello.mp3,Music/Artist One/01 Hello.mp3,\"Favorites.m3u; Car, Drive.m3u\",2026-12-20T07:00:00Z,true",
-            "2,1,3,Plain Song,Solo,Record,plain.mp3,Music/Solo/plain.mp3,,2026-12-19T12:30:00Z,false",
+            "rank,early_skip_count,first_half_skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library",
+            "1,12,19,0,\"Hello, \"\"World\"\"\",Artist One; Artist Two,\"Album\nLine2\",01 Hello.mp3,Music/Artist One/01 Hello.mp3,\"Favorites.m3u; Car, Drive.m3u\",2026-12-20T07:00:00Z,true",
+            "2,1,3,3,Plain Song,Solo,Record,plain.mp3,Music/Solo/plain.mp3,,2026-12-19T12:30:00Z,false",
         ).joinToString("\n") + "\n"
 
         assertEquals(expected, csv)

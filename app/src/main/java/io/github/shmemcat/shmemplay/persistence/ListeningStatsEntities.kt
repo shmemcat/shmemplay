@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
     tableName = "track_skip_stats",
     indices = [
         Index(value = ["skip_count"]),
+        Index(value = ["first_half_skip_count"]),
     ],
 )
 data class TrackSkipStatEntity(
@@ -29,6 +30,8 @@ data class TrackSkipStatEntity(
     val album: String,
     @ColumnInfo(name = "skip_count")
     val skipCount: Int,
+    @ColumnInfo(name = "first_half_skip_count", defaultValue = "0")
+    val firstHalfSkipCount: Int = skipCount,
     @ColumnInfo(name = "last_skipped_at_epoch_ms")
     val lastSkippedAtEpochMs: Long,
 )
@@ -74,7 +77,8 @@ interface ListeningStatsDao {
     @Query(
         """
         UPDATE track_skip_stats SET
-            skip_count = skip_count + 1,
+            skip_count = skip_count + :earlyIncrement,
+            first_half_skip_count = first_half_skip_count + :firstHalfIncrement,
             title = :title,
             artist = :artist,
             album = :album,
@@ -87,6 +91,8 @@ interface ListeningStatsDao {
         title: String,
         artist: String,
         album: String,
+        earlyIncrement: Int,
+        firstHalfIncrement: Int,
         skippedAtEpochMs: Long,
     ): Int
 
@@ -97,19 +103,33 @@ interface ListeningStatsDao {
         artist: String,
         album: String,
         skippedAtEpochMs: Long,
+        withinEarlyThreshold: Boolean = true,
+        withinFirstHalf: Boolean = true,
     ) {
+        val earlyInc = if (withinEarlyThreshold) 1 else 0
+        val firstHalfInc = if (withinFirstHalf || withinEarlyThreshold) 1 else 0
+        if (earlyInc == 0 && firstHalfInc == 0) return
         val inserted = insertSkipIgnore(
             TrackSkipStatEntity(
                 trackKey = trackKey,
                 title = title,
                 artist = artist,
                 album = album,
-                skipCount = 1,
+                skipCount = earlyInc,
+                firstHalfSkipCount = firstHalfInc,
                 lastSkippedAtEpochMs = skippedAtEpochMs,
             ),
         )
         if (inserted == -1L) {
-            incrementSkip(trackKey, title, artist, album, skippedAtEpochMs)
+            incrementSkip(
+                trackKey = trackKey,
+                title = title,
+                artist = artist,
+                album = album,
+                earlyIncrement = earlyInc,
+                firstHalfIncrement = firstHalfInc,
+                skippedAtEpochMs = skippedAtEpochMs,
+            )
         }
     }
 
@@ -168,8 +188,8 @@ interface ListeningStatsDao {
     @Query(
         """
         SELECT * FROM track_skip_stats
-        WHERE skip_count > 0
-        ORDER BY skip_count DESC, last_skipped_at_epoch_ms DESC
+        WHERE first_half_skip_count > 0 OR skip_count > 0
+        ORDER BY first_half_skip_count DESC, skip_count DESC, last_skipped_at_epoch_ms DESC
         """,
     )
     fun observeMostSkipped(): Flow<List<TrackSkipStatEntity>>
@@ -203,6 +223,9 @@ interface ListeningStatsDao {
 
     @Query("SELECT COALESCE(skip_count, 0) FROM track_skip_stats WHERE track_key = :trackKey")
     suspend fun getSkipCount(trackKey: String): Int?
+
+    @Query("SELECT * FROM track_skip_stats WHERE track_key = :trackKey LIMIT 1")
+    suspend fun getSkipStat(trackKey: String): TrackSkipStatEntity?
 
     @Query("DELETE FROM track_skip_stats")
     suspend fun resetAllSkips()

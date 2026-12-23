@@ -368,10 +368,16 @@ class PlayerRepository internal constructor(
         }
     }
 
-    private fun recordSkipAsync(track: QueueTrack) {
+    private fun recordSkipAsync(event: RecordedSkipEvent) {
         scope.launch(Dispatchers.IO) {
-            runCatching { statsRecorder.recordSkip(track) }
-                .onFailure { Log.w(TAG, "Failed to record skip stat for ${track.id}", it) }
+            runCatching {
+                statsRecorder.recordSkip(
+                    track = event.track,
+                    withinEarlyThreshold = event.withinEarlyThreshold,
+                    withinFirstHalf = event.withinFirstHalf,
+                )
+            }
+                .onFailure { Log.w(TAG, "Failed to record skip stat for ${event.track.id}", it) }
         }
     }
 

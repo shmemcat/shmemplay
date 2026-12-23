@@ -323,6 +323,7 @@ object LocalStateBackupManager {
                     .put("artist", row.artist)
                     .put("album", row.album)
                     .put("skipCount", row.skipCount)
+                    .put("firstHalfSkipCount", row.firstHalfSkipCount)
                     .put("lastSkippedAtEpochMs", row.lastSkippedAtEpochMs),
             )
         }
@@ -351,12 +352,19 @@ object LocalStateBackupManager {
         val skipsArray = obj.optJSONArray("skips") ?: JSONArray()
         val skips = List(skipsArray.length()) { i ->
             val item = skipsArray.getJSONObject(i)
+            val skipCount = item.optInt("skipCount", 0).coerceAtLeast(0)
+            val firstHalfSkipCount = if (item.has("firstHalfSkipCount")) {
+                item.optInt("firstHalfSkipCount", skipCount).coerceAtLeast(skipCount)
+            } else {
+                skipCount
+            }
             TrackSkipStatEntity(
                 trackKey = item.getString("trackKey"),
                 title = item.optString("title"),
                 artist = item.optString("artist"),
                 album = item.optString("album"),
-                skipCount = item.optInt("skipCount", 0).coerceAtLeast(0),
+                skipCount = skipCount,
+                firstHalfSkipCount = firstHalfSkipCount,
                 lastSkippedAtEpochMs = item.optLong("lastSkippedAtEpochMs", 0L).coerceAtLeast(0L),
             )
         }

@@ -62,7 +62,7 @@ class LocalStateBackupManagerTest {
                 TrackMonthlyPlayEntity(202612, "music/m83/02 midnight city.mp3", "Midnight City", "M83", "Hurry Up", 7, 1_700_000L, 1_700_000_000_000L),
             ),
             skips = listOf(
-                TrackSkipStatEntity("music/other.mp3", "Skip Me", "Artist", "Album", 3, 1_700_000_000_100L),
+                TrackSkipStatEntity("music/other.mp3", "Skip Me", "Artist", "Album", skipCount = 3, firstHalfSkipCount = 7, lastSkippedAtEpochMs = 1_700_000_000_100L),
             ),
             skipCounterSinceEpochMs = 1_690_000_000_000L,
         )

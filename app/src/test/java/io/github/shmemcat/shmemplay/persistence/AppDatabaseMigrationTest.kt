@@ -76,7 +76,7 @@ class AppDatabaseMigrationTest {
         }
 
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .build()
         try {
             val alias = database.approvedAliasDao().all().single()
@@ -161,7 +161,7 @@ class AppDatabaseMigrationTest {
         }
 
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .build()
         try {
             val row = database.playlistOperationDao().get("op")!!
@@ -244,7 +244,7 @@ class AppDatabaseMigrationTest {
         }
 
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_3_4)
+            .addMigrations(AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .build()
         try {
             assertEquals(99L, database.approvedAliasDao().all().single().targetMediaId)
@@ -275,6 +275,107 @@ class AppDatabaseMigrationTest {
             dao.resetAllSkips()
             assertEquals(0, dao.observeMostSkipped().first().size)
             assertEquals(3, dao.getPlayCount("path:Music/a.mp3"))
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun migrationFourToFiveBackfillsFirstHalfSkipsAndTracksBothCounters() = runBlocking {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val name = "migration-${System.nanoTime()}.db"
+        val configuration = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(name)
+            .callback(
+                object : SupportSQLiteOpenHelper.Callback(4) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE `approved_alias` (
+                                `alias_id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                `evidence_fingerprint` BLOB NOT NULL,
+                                `target_volume_name` TEXT NOT NULL,
+                                `target_media_id` INTEGER NOT NULL,
+                                `target_display_name` TEXT NOT NULL,
+                                `target_size_bytes` INTEGER,
+                                `target_duration_ms` INTEGER,
+                                `created_at_epoch_ms` INTEGER NOT NULL,
+                                `last_validated_at_epoch_ms` INTEGER
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            "CREATE UNIQUE INDEX `index_approved_alias_evidence_fingerprint` " +
+                                "ON `approved_alias` (`evidence_fingerprint`)",
+                        )
+                        db.execSQL(
+                            "CREATE INDEX `index_approved_alias_target_volume_name_target_media_id` " +
+                                "ON `approved_alias` (`target_volume_name`, `target_media_id`)",
+                        )
+                        AppDatabase.MIGRATION_1_2.migrate(db)
+                        AppDatabase.MIGRATION_2_3.migrate(db)
+                        AppDatabase.MIGRATION_3_4.migrate(db)
+                    }
+
+                    override fun onUpgrade(
+                        db: SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                },
+            )
+            .build()
+        FrameworkSQLiteOpenHelperFactory().create(configuration).use { helper ->
+            helper.writableDatabase.execSQL(
+                """
+                INSERT INTO track_skip_stats (
+                    track_key, title, artist, album, skip_count, last_skipped_at_epoch_ms
+                ) VALUES ('path:Music/legacy.mp3', 'Legacy', 'Artist', 'Album', 4, 1000)
+                """.trimIndent(),
+            )
+        }
+
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name)
+            .addMigrations(AppDatabase.MIGRATION_4_5)
+            .build()
+        try {
+            val dao = database.listeningStatsDao()
+            val migrated = dao.getSkipStat("path:Music/legacy.mp3")!!
+            assertEquals(4, migrated.skipCount)
+            assertEquals(4, migrated.firstHalfSkipCount)
+
+            // First-half-only skip increments only firstHalfSkipCount.
+            dao.recordSkip(
+                trackKey = "path:Music/legacy.mp3",
+                title = "Legacy",
+                artist = "Artist",
+                album = "Album",
+                skippedAtEpochMs = 2000L,
+                withinEarlyThreshold = false,
+                withinFirstHalf = true,
+            )
+            val afterFirstHalf = dao.getSkipStat("path:Music/legacy.mp3")!!
+            assertEquals(4, afterFirstHalf.skipCount)
+            assertEquals(5, afterFirstHalf.firstHalfSkipCount)
+
+            // New track with first-half-only skip appears in observeMostSkipped() with skipCount = 0.
+            dao.recordSkip(
+                trackKey = "path:Music/half-only.mp3",
+                title = "Half Only",
+                artist = "Artist B",
+                album = "Album B",
+                skippedAtEpochMs = 3000L,
+                withinEarlyThreshold = false,
+                withinFirstHalf = true,
+            )
+            val halfOnly = dao.getSkipStat("path:Music/half-only.mp3")!!
+            assertEquals(0, halfOnly.skipCount)
+            assertEquals(1, halfOnly.firstHalfSkipCount)
+            assertEquals(
+                listOf("path:Music/legacy.mp3", "path:Music/half-only.mp3"),
+                dao.observeMostSkipped().first().map { it.trackKey },
+            )
         } finally {
             database.close()
             context.deleteDatabase(name)

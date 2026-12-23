@@ -216,15 +216,23 @@ class PlayerRepositoryTest {
             QueueTrack("a", "content://a", "Song A", "Artist A", "Album A", durationMs = 10_000L, filename = "a.mp3", relativePath = "Music/"),
             QueueTrack("b", "content://b", "Song B", "Artist B", "Album B", durationMs = 100_000L, filename = "b.mp3", relativePath = "Music/"),
             QueueTrack("c", "content://c", "Song C", "Artist C", "Album C", durationMs = 100_000L, filename = "c.mp3", relativePath = "Music/"),
+            QueueTrack("d", "content://d", "Song D", "Artist D", "Album D", durationMs = 100_000L, filename = "d.mp3", relativePath = "Music/"),
         )
         val book = QueueBook().create("q", "Queue", tracks, "a")
         File(directory, "player-queues-v1.bin").outputStream().use { QueueCodec.write(book, it) }
         val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) { override fun getFilesDir() = directory }
         val recordedPlays = java.util.Collections.synchronizedList(mutableListOf<String>())
-        val recordedSkips = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val recordedSkips = java.util.Collections.synchronizedList(mutableListOf<Triple<String, Boolean, Boolean>>())
         val recorder = object : ListeningStatsRecorder {
             override suspend fun recordPlay(track: QueueTrack, listenedMs: Long, nowEpochMs: Long) { recordedPlays += track.id }
-            override suspend fun recordSkip(track: QueueTrack, nowEpochMs: Long) { recordedSkips += track.id }
+            override suspend fun recordSkip(
+                track: QueueTrack,
+                withinEarlyThreshold: Boolean,
+                withinFirstHalf: Boolean,
+                nowEpochMs: Long,
+            ) {
+                recordedSkips += Triple(track.id, withinEarlyThreshold, withinFirstHalf)
+            }
         }
         val repository = PlayerRepository(context, recorder)
         try {
@@ -232,11 +240,11 @@ class PlayerRepositoryTest {
             val engine = Engine(); repository.attach(engine)
             engine.playing = true
 
-            // Rapid skip on track A at 0ms -> counts as skip.
+            // Rapid skip on track A at 0ms -> counts as both <=10s and <50%.
             engine.positionMs = 0L
             repository.next(manual = true)
             waitUntil { engine.current == "b" && recordedSkips.size == 1 }
-            assertEquals(listOf("a"), recordedSkips.toList())
+            assertEquals(listOf(Triple("a", true, true)), recordedSkips.toList())
 
             // Listen to 70% of track B (70s of 100s) -> counts play #1.
             var pos = 0L
@@ -260,10 +268,24 @@ class PlayerRepositoryTest {
             waitUntil { recordedPlays.size == 2 }
             assertEquals(listOf("b", "b"), recordedPlays.toList())
 
-            // Manual next on track B at 70s (> 10s) -> does NOT count as skip.
+            // Manual next on track B at 70s (past 50% and play recorded) -> does NOT count as skip.
             repository.next(manual = true)
             waitUntil { engine.current == "c" }
-            assertEquals(listOf("a"), recordedSkips.toList())
+            assertEquals(listOf(Triple("a", true, true)), recordedSkips.toList())
+
+            // Listen to 30s of track C (100s duration: >10s, <50%) and hit Next -> first-half skip only.
+            pos = 0L
+            repeat(30) {
+                pos += 1_000L
+                engine.positionMs = pos
+                repository.tick()
+            }
+            repository.next(manual = true)
+            waitUntil { recordedSkips.size == 2 }
+            assertEquals(
+                listOf(Triple("a", true, true), Triple("c", false, true)),
+                recordedSkips.toList(),
+            )
         } finally {
             repository.close()
             directory.deleteRecursively()

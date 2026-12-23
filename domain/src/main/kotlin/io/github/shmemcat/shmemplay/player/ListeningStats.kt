@@ -32,9 +32,15 @@ data class RecordedPlayEvent(
     val listenedMs: Long,
 )
 
+data class RecordedSkipEvent(
+    val track: QueueTrack,
+    val withinEarlyThreshold: Boolean,
+    val withinFirstHalf: Boolean,
+)
+
 data class EndTransitionEvents(
     val recordedPlay: RecordedPlayEvent? = null,
-    val recordedSkip: QueueTrack? = null,
+    val recordedSkip: RecordedSkipEvent? = null,
 )
 
 /**
@@ -116,20 +122,27 @@ class ListeningSessionTracker(
         val clampedPos = positionMs.coerceAtLeast(0L)
         val observedPlay = observe(queueId, track, clampedPos, playing)
         var recordedPlay = observedPlay
-        var recordedSkip: QueueTrack? = null
+        var recordedSkip: RecordedSkipEvent? = null
 
         if (manualNext) {
-            val isShortInterludePastHalf =
-                track.durationMs in 1L..earlySkipThresholdMs && clampedPos >= track.durationMs / 2L
-            if (
-                transitioned &&
-                playing &&
-                !playRecorded &&
-                clampedPos <= earlySkipThresholdMs &&
-                listenedMs <= earlySkipThresholdMs &&
-                !isShortInterludePastHalf
-            ) {
-                recordedSkip = track
+            if (transitioned && playing && !playRecorded) {
+                val duration = track.durationMs
+                val halfMs = if (duration > 0L) duration / 2L else 0L
+                val withinFirstHalf = if (duration > 0L) {
+                    clampedPos < halfMs && listenedMs < halfMs
+                } else {
+                    clampedPos <= earlySkipThresholdMs && listenedMs <= earlySkipThresholdMs
+                }
+                val withinEarly = withinFirstHalf &&
+                    clampedPos <= earlySkipThresholdMs &&
+                    listenedMs <= earlySkipThresholdMs
+                if (withinFirstHalf || withinEarly) {
+                    recordedSkip = RecordedSkipEvent(
+                        track = track,
+                        withinEarlyThreshold = withinEarly,
+                        withinFirstHalf = true,
+                    )
+                }
             }
         } else {
             // Natural end-of-song: count if not already recorded and the user actually listened to at least half.
@@ -324,7 +337,8 @@ object WrappedAggregator {
 
 data class SkippedTrackCsvRow(
     val rank: Int,
-    val skipCount: Int,
+    val earlySkipCount: Int,
+    val firstHalfSkipCount: Int,
     val playCount: Int,
     val title: String,
     val artist: String,
@@ -338,7 +352,7 @@ data class SkippedTrackCsvRow(
 
 object ListeningStatsCsv {
     private const val HEADER =
-        "rank,skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library"
+        "rank,early_skip_count,first_half_skip_count,play_count,title,artist,album,filename,canonical_path,playlists,last_skipped_at,in_library"
 
     fun formatSkippedTracks(rows: List<SkippedTrackCsvRow>): String = buildString {
         append(HEADER)
@@ -346,7 +360,9 @@ object ListeningStatsCsv {
         for (row in rows) {
             append(row.rank)
             append(',')
-            append(row.skipCount)
+            append(row.earlySkipCount)
+            append(',')
+            append(row.firstHalfSkipCount)
             append(',')
             append(row.playCount)
             append(',')

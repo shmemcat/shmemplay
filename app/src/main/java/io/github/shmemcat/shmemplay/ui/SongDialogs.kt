@@ -233,7 +233,7 @@ internal fun SongInfoDialog(
                 listeningCounts?.let { counts ->
                     Column {
                         Text("Listening stats", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                        Text("${counts.playCount} plays · ${counts.skipCount} early skips")
+                        Text("${counts.playCount} plays · ${counts.skipCount} skips (≤10s) · ${counts.firstHalfSkipCount} skips (<50%)")
                     }
                 }
                 track.replayGain?.takeIf { it.hasAny }?.let { rg ->

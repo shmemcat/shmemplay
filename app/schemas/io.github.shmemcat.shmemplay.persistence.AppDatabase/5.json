@@ -1,0 +1,486 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 5,
+    "identityHash": "822ec1f3bf9d9fe69d19938cab54fc3b",
+    "entities": [
+      {
+        "tableName": "approved_alias",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`alias_id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `evidence_fingerprint` BLOB NOT NULL, `target_volume_name` TEXT NOT NULL, `target_media_id` INTEGER NOT NULL, `target_display_name` TEXT NOT NULL, `target_size_bytes` INTEGER, `target_duration_ms` INTEGER, `created_at_epoch_ms` INTEGER NOT NULL, `last_validated_at_epoch_ms` INTEGER)",
+        "fields": [
+          {
+            "fieldPath": "aliasId",
+            "columnName": "alias_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "evidenceFingerprint",
+            "columnName": "evidence_fingerprint",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetVolumeName",
+            "columnName": "target_volume_name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetMediaId",
+            "columnName": "target_media_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetDisplayName",
+            "columnName": "target_display_name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetSizeBytes",
+            "columnName": "target_size_bytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "targetDurationMs",
+            "columnName": "target_duration_ms",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "created_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastValidatedAtEpochMs",
+            "columnName": "last_validated_at_epoch_ms",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "alias_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_approved_alias_evidence_fingerprint",
+            "unique": true,
+            "columnNames": [
+              "evidence_fingerprint"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_approved_alias_evidence_fingerprint` ON `${TABLE_NAME}` (`evidence_fingerprint`)"
+          },
+          {
+            "name": "index_approved_alias_target_volume_name_target_media_id",
+            "unique": false,
+            "columnNames": [
+              "target_volume_name",
+              "target_media_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_approved_alias_target_volume_name_target_media_id` ON `${TABLE_NAME}` (`target_volume_name`, `target_media_id`)"
+          }
+        ]
+      },
+      {
+        "tableName": "playlist_operation",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`operation_id` TEXT NOT NULL, `action` TEXT NOT NULL, `state` TEXT NOT NULL, `created_at_epoch_ms` INTEGER NOT NULL, `updated_at_epoch_ms` INTEGER NOT NULL, `track_identity_redacted` TEXT NOT NULL, `approval_source` TEXT NOT NULL, `parser_contract` TEXT NOT NULL, `writer_contract` TEXT NOT NULL, `profile_contract` TEXT NOT NULL, `error_code` TEXT, `undo_of_operation_id` TEXT, PRIMARY KEY(`operation_id`))",
+        "fields": [
+          {
+            "fieldPath": "operationId",
+            "columnName": "operation_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "action",
+            "columnName": "action",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "created_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updated_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "trackIdentityRedacted",
+            "columnName": "track_identity_redacted",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "approvalSource",
+            "columnName": "approval_source",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "parserContract",
+            "columnName": "parser_contract",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "writerContract",
+            "columnName": "writer_contract",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "profileContract",
+            "columnName": "profile_contract",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "errorCode",
+            "columnName": "error_code",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "undoOfOperationId",
+            "columnName": "undo_of_operation_id",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "operation_id"
+          ]
+        }
+      },
+      {
+        "tableName": "playlist_operation_target",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`target_id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `operation_id` TEXT NOT NULL, `target_order` INTEGER NOT NULL, `document_identity` TEXT NOT NULL, `display_name` TEXT NOT NULL, `state` TEXT NOT NULL, `original_existed` INTEGER NOT NULL, `original_byte_sha256` TEXT NOT NULL, `original_semantic_sha256` TEXT NOT NULL, `expected_byte_sha256` TEXT NOT NULL, `expected_semantic_sha256` TEXT NOT NULL, `backup_name` TEXT, `backup_sha256` TEXT, `generated_path` TEXT NOT NULL, `original_occurrence_indexes` TEXT NOT NULL, `original_occurrence_count` INTEGER NOT NULL, `expected_occurrence_count` INTEGER NOT NULL, `error_code` TEXT, FOREIGN KEY(`operation_id`) REFERENCES `playlist_operation`(`operation_id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "targetId",
+            "columnName": "target_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "operationId",
+            "columnName": "operation_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetOrder",
+            "columnName": "target_order",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "documentIdentity",
+            "columnName": "document_identity",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "display_name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalExisted",
+            "columnName": "original_existed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalByteSha256",
+            "columnName": "original_byte_sha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalSemanticSha256",
+            "columnName": "original_semantic_sha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedByteSha256",
+            "columnName": "expected_byte_sha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedSemanticSha256",
+            "columnName": "expected_semantic_sha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "backupName",
+            "columnName": "backup_name",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "backupSha256",
+            "columnName": "backup_sha256",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "generatedPath",
+            "columnName": "generated_path",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalOccurrenceIndexes",
+            "columnName": "original_occurrence_indexes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalOccurrenceCount",
+            "columnName": "original_occurrence_count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedOccurrenceCount",
+            "columnName": "expected_occurrence_count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "errorCode",
+            "columnName": "error_code",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "target_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_playlist_operation_target_operation_id",
+            "unique": false,
+            "columnNames": [
+              "operation_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playlist_operation_target_operation_id` ON `${TABLE_NAME}` (`operation_id`)"
+          },
+          {
+            "name": "index_playlist_operation_target_state",
+            "unique": false,
+            "columnNames": [
+              "state"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_playlist_operation_target_state` ON `${TABLE_NAME}` (`state`)"
+          },
+          {
+            "name": "index_playlist_operation_target_operation_id_target_order",
+            "unique": true,
+            "columnNames": [
+              "operation_id",
+              "target_order"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_playlist_operation_target_operation_id_target_order` ON `${TABLE_NAME}` (`operation_id`, `target_order`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "playlist_operation",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "operation_id"
+            ],
+            "referencedColumns": [
+              "operation_id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "track_skip_stats",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`track_key` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `album` TEXT NOT NULL, `skip_count` INTEGER NOT NULL, `first_half_skip_count` INTEGER NOT NULL DEFAULT 0, `last_skipped_at_epoch_ms` INTEGER NOT NULL, PRIMARY KEY(`track_key`))",
+        "fields": [
+          {
+            "fieldPath": "trackKey",
+            "columnName": "track_key",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "artist",
+            "columnName": "artist",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "album",
+            "columnName": "album",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "skipCount",
+            "columnName": "skip_count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "firstHalfSkipCount",
+            "columnName": "first_half_skip_count",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "lastSkippedAtEpochMs",
+            "columnName": "last_skipped_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "track_key"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_track_skip_stats_skip_count",
+            "unique": false,
+            "columnNames": [
+              "skip_count"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_track_skip_stats_skip_count` ON `${TABLE_NAME}` (`skip_count`)"
+          },
+          {
+            "name": "index_track_skip_stats_first_half_skip_count",
+            "unique": false,
+            "columnNames": [
+              "first_half_skip_count"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_track_skip_stats_first_half_skip_count` ON `${TABLE_NAME}` (`first_half_skip_count`)"
+          }
+        ]
+      },
+      {
+        "tableName": "track_monthly_plays",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`year_month` INTEGER NOT NULL, `track_key` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `album` TEXT NOT NULL, `play_count` INTEGER NOT NULL, `listened_ms` INTEGER NOT NULL, `last_played_at_epoch_ms` INTEGER NOT NULL, PRIMARY KEY(`year_month`, `track_key`))",
+        "fields": [
+          {
+            "fieldPath": "yearMonth",
+            "columnName": "year_month",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "trackKey",
+            "columnName": "track_key",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "title",
+            "columnName": "title",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "artist",
+            "columnName": "artist",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "album",
+            "columnName": "album",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "playCount",
+            "columnName": "play_count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "listenedMs",
+            "columnName": "listened_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastPlayedAtEpochMs",
+            "columnName": "last_played_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "year_month",
+            "track_key"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_track_monthly_plays_track_key",
+            "unique": false,
+            "columnNames": [
+              "track_key"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_track_monthly_plays_track_key` ON `${TABLE_NAME}` (`track_key`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '822ec1f3bf9d9fe69d19938cab54fc3b')"
+    ]
+  }
+}
